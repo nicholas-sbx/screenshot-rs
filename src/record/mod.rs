@@ -184,65 +184,27 @@ pub fn workspace(monitors: &[(String, IRect)]) -> IRect {
     monitors.iter().fold(IRect::default(), |acc, (_, r)| if acc.is_empty() { *r } else { acc.united(r) })
 }
 
-/// Which part of the desktop (global logical pixels) a portal stream at
-/// `position` with `size` shows: one monitor, or the whole workspace.
-/// Desktops differ in whether they report these in logical or device
-/// pixels, so a monitor matches by place and shape; failing that, the
-/// values are taken as logical, as the portal documents.
-pub fn stream_shows(position: (i32, i32), size: (i32, i32), scale: f64, screens: &[IRect]) -> IRect {
-    let ((x, y), (w, h)) = (position, size);
-    if w <= 0 || h <= 0 {
-        return IRect::new(x, y, w.max(1), h.max(1));
-    }
-    let whole = screens.iter().fold(IRect::default(), |acc, r| if acc.is_empty() { *r } else { acc.united(r) });
-    let aspect = w as f64 / h as f64;
-    let place_fits = |g: &IRect| (x, y) == (g.x, g.y) || ((x as f64 - g.x as f64 * scale).abs() <= 2.0 && (y as f64 - g.y as f64 * scale).abs() <= 2.0);
-    let fits: Vec<IRect> = screens
-        .iter()
-        .chain(std::iter::once(&whole))
-        .filter(|g| place_fits(g) && (g.w as f64 / g.h.max(1) as f64 - aspect).abs() <= 0.01 * aspect)
-        .copied()
-        .collect();
-    for g in &fits {
-        if (g.w, g.h) == (w, h) || ((g.w as f64 * scale - w as f64).abs() <= 2.0 && (g.h as f64 * scale - h as f64).abs() <= 2.0) {
-            return *g;
+/// Identify the shared logical rectangle from portal metadata and the actual
+/// stream. Pixel dimensions may be scaled, so equally shaped outputs need
+/// position information. The requested region is never evidence of identity.
+pub fn stream_geometry(position: Option<(i32, i32)>, size: Option<(i32, i32)>, measured: Option<(u32, u32)>, screens: &[IRect]) -> Option<IRect> {
+    let whole = screens.iter().fold(IRect::default(), |acc, screen| acc.united(screen));
+    let mut found = None;
+    let workspace_candidate = (screens.len() > 1).then_some(&whole);
+    for &r in screens.iter().chain(workspace_candidate).filter(|r| !r.is_empty()) {
+        if position.is_some_and(|p| p != (r.x, r.y)) {
+            continue;
         }
-    }
-    fits.first().copied().unwrap_or(IRect::new(x, y, w, h))
-}
-
-/// What a stream measured at `measured` pixels shows, checked against what
-/// the portal `reported` (KDE leaves position and size out for a shared
-/// workspace): a monitor or the whole workspace whose size, in logical or
-/// device pixels, is the stream's. Where two fit (identical monitors), the
-/// one with the `area` wins. None: nothing fits.
-pub fn stream_measured(measured: (u32, u32), reported: Option<IRect>, area: IRect, scale: f64, screens: &[IRect]) -> Option<IRect> {
-    let (mw, mh) = (measured.0 as f64, measured.1 as f64);
-    if mw <= 0.0 || mh <= 0.0 {
-        return reported;
-    }
-    let aspect = mw / mh;
-    let same_shape = |g: &IRect| (g.w as f64 / g.h.max(1) as f64 - aspect).abs() <= 0.015 * aspect;
-    if let Some(r) = reported.filter(|r| same_shape(r)) {
-        return Some(r);
-    }
-    let whole = screens.iter().fold(IRect::default(), |acc, r| if acc.is_empty() { *r } else { acc.united(r) });
-    let mut candidates: Vec<IRect> = Vec::new();
-    for g in screens.iter().chain(std::iter::once(&whole)) {
-        if !candidates.contains(g) {
-            candidates.push(*g);
+        let fits = |w: f64, h: f64| w > 0.0 && h > 0.0 && (r.w as f64 / r.h as f64 - w / h).abs() <= 0.015 * w / h;
+        if size.is_some_and(|(w, h)| !fits(w.into(), h.into())) || measured.is_some_and(|(w, h)| !fits(w.into(), h.into())) {
+            continue;
         }
-    }
-    candidates.sort_by_key(|g| !g.contains_rect(&area)); // (the area's own first)
-    let mut scales = vec![1.0, scale];
-    scales.sort_by(f64::total_cmp);
-    scales.dedup();
-    for k in scales {
-        if let Some(g) = candidates.iter().find(|g| (g.w as f64 * k - mw).abs() <= 2.0 && (g.h as f64 * k - mh).abs() <= 2.0) {
-            return Some(*g);
+        if found.is_some() {
+            return None;
         }
+        found = Some(r);
     }
-    candidates.into_iter().find(|g| same_shape(g))
+    found
 }
 
 // -- tools -------------------------------------------------------------------------------
@@ -953,16 +915,21 @@ mod tests {
     #[test]
     fn streams_are_matched_to_monitors() {
         let screens = [IRect::new(0, 0, 1920, 1080), IRect::new(1920, 0, 1280, 1024)];
-        // Logical or device pixels, at its place.
-        assert_eq!(stream_shows((1920, 0), (1280, 1024), 1.0, &screens), screens[1]);
-        assert_eq!(stream_shows((0, 0), (3840, 2160), 2.0, &screens), screens[0]);
-        // The whole workspace.
-        assert_eq!(stream_shows((0, 0), (3200, 1080), 1.0, &screens), IRect::new(0, 0, 3200, 1080));
-        // Measured: KDE gives nothing for a workspace.
-        let area = IRect::new(10, 10, 100, 100);
-        assert_eq!(stream_measured((3200, 1080), None, area, 1.0, &screens), Some(IRect::new(0, 0, 3200, 1080)));
-        assert_eq!(stream_measured((3840, 2160), None, area, 2.0, &screens), Some(screens[0]));
-        assert_eq!(stream_measured((640, 480), None, area, 1.0, &screens), None);
+        let whole = IRect::new(0, 0, 3200, 1080);
+        assert_eq!(stream_geometry(Some((1920, 0)), Some((1280, 1024)), None, &screens), Some(screens[1]));
+        assert_eq!(stream_geometry(Some((0, 0)), Some((3840, 2160)), None, &screens), Some(screens[0]));
+        assert_eq!(stream_geometry(None, None, Some((3200, 1080)), &screens), Some(whole));
+        assert_eq!(stream_geometry(None, None, Some((3840, 2160)), &screens), Some(screens[0]));
+        assert_eq!(stream_geometry(None, None, Some((640, 480)), &screens), None);
+
+        let twin = [screens[0], IRect::new(1920, 0, 1920, 1080)];
+        assert_eq!(stream_geometry(None, None, Some((1920, 1080)), &twin), None);
+        assert_eq!(stream_geometry(Some((1920, 0)), None, Some((1920, 1080)), &twin), Some(twin[1]));
+        assert_eq!(stream_geometry(Some((1920, 0)), None, Some((3840, 1080)), &twin), None);
+        assert_eq!(stream_geometry(None, None, None, &twin), None);
+        let mirrored = [twin[0], twin[0]];
+        assert_eq!(stream_geometry(Some((0, 0)), None, Some((1920, 1080)), &mirrored), None);
+        assert_eq!(stream_geometry(None, None, None, &twin[..1]), Some(twin[0]));
     }
 
     #[test]

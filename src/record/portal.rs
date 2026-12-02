@@ -126,33 +126,17 @@ impl ScreenCast {
         let (node, props) = streams.into_iter().next().ok_or_else(|| Failure::Failed("the screen-cast portal shared no screen".into()))?;
         cast.node = node;
         let pair = |name: &str| -> Option<(i32, i32)> { props.get(name).and_then(|v| v.try_clone().ok()).and_then(|v| <(i32, i32)>::try_from(v).ok()) };
-        if let (Some(pos), Some(size)) = (pair("position"), pair("size")) {
-            cast.reported = format!("position {},{} size {}x{}", pos.0, pos.1, size.0, size.1);
-            cast.stream_rect = Some(super::stream_shows(pos, size, target.scale, &screens(target)));
-        }
-        // Whatever the desktop says (or doesn't), the stream's real size counts.
+        let position = pair("position");
+        let size = pair("size");
+        cast.reported = format!("position {position:?}, size {size:?}");
         cast.frame_size = cast.measure();
-        if let Some(size) = cast.frame_size {
-            cast.stream_rect = super::stream_measured(size, cast.stream_rect, target.rect, target.scale, &screens(target)).or(cast.stream_rect);
-        }
-        let whole = super::workspace(&target.monitors);
-        let shared = cast.shared_monitor(target);
-        let all = target.monitors.len() > 1 && cast.stream_rect == Some(whole);
-        if let Some(t) = results.get("restore_token").and_then(|v| v.try_clone().ok()).and_then(|v| String::try_from(v).ok())
-            && (shared.is_some() || all)
-        {
-            let mut tokens = config::load_state().get("screencast_tokens").and_then(|t| t.as_object().cloned()).unwrap_or_default();
-            let at = if all { WORKSPACE.to_string() } else { shared.clone().unwrap_or_default() };
-            tokens.insert(at, serde_json::Value::from(t));
-            config::update_state(vec![("screencast_tokens", serde_json::Value::Object(tokens))]);
-        }
-        // A stream of the whole workspace is fine too, as long as the area is in it.
-        let shows_area = match cast.stream_rect {
-            Some(r) => r.contains_rect(&target.rect),
-            None => shared.as_ref().is_none_or(|s| *s == target.monitor_name),
-        };
-        if !shows_area {
-            let what = shared.unwrap_or_else(|| "a different part of the desktop".into());
+        let shown = super::stream_geometry(position, size, cast.frame_size, &screens(target))
+            .ok_or_else(|| Failure::Failed("Could not identify the shared screen. Record again and share the full workspace.".into()))?;
+        cast.stream_rect = Some(shown);
+        let all = target.monitors.len() > 1 && shown == super::workspace(&target.monitors);
+        let shared = target.monitors.iter().find(|m| m.1 == shown).map(|m| &m.0);
+        if !shown.contains_rect(&target.rect) {
+            let what = shared.map_or("a different part of the desktop", String::as_str);
             let name = &target.monitor_name;
             if target.spans() {
                 let on: Vec<&str> = target.monitors.iter().filter(|m| m.1.intersects(&target.rect)).map(|m| m.0.as_str()).collect();
@@ -163,21 +147,15 @@ impl ScreenCast {
             }
             return Err(Failure::Failed(format!("The shared screen is {what}, but the area is on {name}. Record again and share {name}.")));
         }
-        Ok(cast)
-    }
-
-    /// The monitor the stream shows (None: all of them, or not known).
-    fn shared_monitor(&self, target: &Target) -> Option<String> {
-        match self.stream_rect {
-            Some(r) => {
-                if target.monitors.len() > 1 && r == super::workspace(&target.monitors) {
-                    return None;
-                }
-                target.monitors.iter().find(|m| (m.1.x, m.1.y) == (r.x, r.y)).map(|m| m.0.clone())
-            }
-            None if target.monitors.len() == 1 => Some(target.monitors[0].0.clone()),
-            None => Some(target.monitor_name.clone()),
+        let token_key = if all { Some(WORKSPACE) } else { shared.map(String::as_str) };
+        if let Some(key) = token_key
+            && let Some(t) = results.get("restore_token").and_then(|v| v.try_clone().ok()).and_then(|v| String::try_from(v).ok())
+        {
+            let mut tokens = config::load_state().get("screencast_tokens").and_then(|t| t.as_object().cloned()).unwrap_or_default();
+            tokens.insert(key.to_string(), serde_json::Value::from(t));
+            config::update_state(vec![("screencast_tokens", serde_json::Value::Object(tokens))]);
         }
+        Ok(cast)
     }
 
     /// A new PipeWire connection for the stream (one per segment).
