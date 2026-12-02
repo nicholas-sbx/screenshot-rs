@@ -2,8 +2,6 @@
 //! painted with whatever painter is handed in (the live overlay or the
 //! full-resolution output), so what you see is what gets saved.
 
-use std::cell::RefCell;
-
 use tiny_skia::PathBuilder;
 
 use crate::geom::{IRect, Point, Rect};
@@ -179,22 +177,6 @@ pub struct Stroke {
     pub marker: bool,
 }
 
-/// What a cover was made from: where, how big, and the picture's identity.
-type CoverKey = (IRect, usize, usize);
-
-/// Mosaic or blur over what's underneath in the original picture, with
-/// the result kept until the shape or the picture changes.
-#[derive(Debug, Default)]
-pub struct CoverCache {
-    cache: RefCell<Option<(CoverKey, Image)>>,
-}
-
-impl Clone for CoverCache {
-    fn clone(&self) -> Self {
-        CoverCache::default()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct TextShape {
     pub pos: Point,
@@ -254,8 +236,9 @@ pub enum Kind {
     Rect(Drag),
     Solid(Drag),
     Ellipse(Drag),
-    Pixelate(Drag, CoverCache),
-    Blur(Drag, CoverCache),
+    // Keep the grain stable between preview and export as underlying pixels change.
+    Pixelate(Drag, u64),
+    Blur(Drag, u64),
     Spotlight(Drag),
     Magnify(Drag),
     Text(TextShape),
@@ -304,8 +287,8 @@ impl Shape {
             Tool::Rect => Kind::Rect(Drag::new(pos, false)),
             Tool::Solid => Kind::Solid(Drag::new(pos, false)),
             Tool::Ellipse => Kind::Ellipse(Drag::new(pos, false)),
-            Tool::Pixelate => Kind::Pixelate(Drag::new(pos, false), CoverCache::default()),
-            Tool::Blur => Kind::Blur(Drag::new(pos, false), CoverCache::default()),
+            Tool::Pixelate => Kind::Pixelate(Drag::new(pos, false), random_seed()),
+            Tool::Blur => Kind::Blur(Drag::new(pos, false), random_seed()),
             Tool::Spotlight => Kind::Spotlight(Drag::new(pos, false)),
             Tool::Magnify => Kind::Magnify(Drag::new(pos, false)),
             _ => return None,
@@ -646,6 +629,10 @@ impl Shape {
         }
     }
 
+    pub fn samples_picture(&self) -> bool {
+        matches!(self.kind, Kind::Pixelate(..) | Kind::Blur(..) | Kind::Magnify(..))
+    }
+
     /// Paint on `p` (logical coordinates); `base` is the picture underneath
     /// and `dpr` its pixels per logical pixel (pixelate and blur use it).
     pub fn paint(&self, p: &mut Painter<'_>, base: &Image, dpr: f32) {
@@ -677,8 +664,8 @@ impl Shape {
             Kind::Rect(d) => p.stroke_rounded_rect(d.rect(), 4.0, Pen::round(self.color, w)),
             Kind::Solid(d) => p.fill_rounded_rect(d.rect(), 3.0, self.color),
             Kind::Ellipse(d) => p.stroke_ellipse(d.rect(), Pen::round(self.color, w)),
-            Kind::Pixelate(d, cache) => paint_cover(p, d.rect(), base, dpr, self.size, cache, false),
-            Kind::Blur(d, cache) => paint_cover(p, d.rect(), base, dpr, self.size, cache, true),
+            Kind::Pixelate(d, seed) => paint_cover(p, d.rect(), base, dpr, self.size, *seed, false),
+            Kind::Blur(d, seed) => paint_cover(p, d.rect(), base, dpr, self.size, *seed, true),
             Kind::Spotlight(d) => paint_spotlights(p, &[d.rect()]),
             Kind::Magnify(d) => paint_magnifier(p, d.rect(), base, dpr, self.size, self.color),
             Kind::Text(t) => paint_text(p, t, self.color, self.size),
@@ -730,18 +717,38 @@ fn paint_arrow(p: &mut Painter<'_>, d: &Drag, color: Color, w: f32) {
 /// in the stack, everything but all of their areas is shaded once (so
 /// they light up alike, overlapping or not); drawings above it aren't.
 pub fn paint_all<'a>(p: &mut Painter<'_>, shapes: impl IntoIterator<Item = &'a Shape>, base: &Image, dpr: f32) {
-    let shapes: Vec<&Shape> = shapes.into_iter().collect();
-    let lit: Vec<Rect> = shapes.iter().filter_map(|s| s.spotlight()).collect();
+    paint_above(p, &[], shapes, base, dpr);
+}
+
+/// Draw a stack above annotations already on the destination. A sampling
+/// effect needs the lower stack at picture resolution even when the view is
+/// zoomed, cropped, or only a damaged tile is being repainted.
+pub fn paint_above<'a>(p: &mut Painter<'_>, lower: &[&'a Shape], shapes: impl IntoIterator<Item = &'a Shape>, base: &Image, dpr: f32) {
+    let shapes: Vec<_> = lower.iter().copied().chain(shapes).collect();
+    let last_sample = shapes.iter().rposition(|s| s.samples_picture()).unwrap_or(0);
+    let mut composite = (last_sample >= lower.len() && last_sample > 0).then(|| base.clone());
+    let lit: Vec<_> = shapes.iter().filter_map(|s| s.spotlight()).collect();
     let mut shaded = false;
-    for s in shapes {
-        if matches!(s.kind, Kind::Spotlight(_)) {
-            if !shaded && !lit.is_empty() {
-                paint_spotlights(p, &lit);
-                shaded = true;
-            }
+    for (i, s) in shapes.into_iter().enumerate() {
+        let spotlight = matches!(s.kind, Kind::Spotlight(_));
+        if spotlight && (shaded || lit.is_empty()) {
             continue;
         }
-        s.paint(p, base, dpr);
+        let paint = |dest: &mut Painter<'_>, source: &Image| {
+            if spotlight { paint_spotlights(dest, &lit) } else { s.paint(dest, source, dpr) }
+        };
+        if i >= lower.len() {
+            paint(p, composite.as_ref().unwrap_or(base));
+        }
+        if i < last_sample
+            && let Some(image) = composite.as_mut()
+        {
+            // Ordinary shapes never read their source. Only overlapping
+            // sampling effects need a snapshot while updating the composite.
+            let snapshot = (i > 0 && s.samples_picture()).then(|| image.clone());
+            paint(&mut Painter::new(image.pixmap_mut(), dpr), snapshot.as_ref().unwrap_or(base));
+        }
+        shaded |= spotlight;
     }
 }
 
@@ -839,27 +846,18 @@ fn paint_label(p: &mut Painter<'_>, t: &TextShape, color: Color, size: usize) {
 }
 
 /// Pixelate (`blur` false) or blur what's under `r` in `base`.
-fn paint_cover(p: &mut Painter<'_>, r: Rect, base: &Image, dpr: f32, size: usize, cache: &CoverCache, blur: bool) {
-    if r.w < 2.0 || r.h < 2.0 {
-        return;
-    }
+fn paint_cover(p: &mut Painter<'_>, r: Rect, base: &Image, dpr: f32, size: usize, seed: u64, blurred: bool) {
     let src =
         IRect::new((r.x * dpr).round() as i32, (r.y * dpr).round() as i32, (r.w * dpr).round() as i32, (r.h * dpr).round() as i32).intersected(&base.rect());
     if src.is_empty() {
         return;
     }
-    let key = (src, size, base.data().as_ptr() as usize);
-    let mut slot = cache.cache.borrow_mut();
-    if slot.as_ref().is_none_or(|(k, _)| *k != key) {
-        let cover = if blur { blur_cover(base, src, dpr, size) } else { pixelate_cover(base, src, dpr, size) };
-        match cover {
-            Some(c) => *slot = Some((key, c)),
-            None => return,
-        }
-    }
-    let Some((_, cover)) = slot.as_ref() else { return };
     let target = Rect::new(src.x as f32 / dpr, src.y as f32 / dpr, src.w as f32 / dpr, src.h as f32 / dpr);
-    p.draw_image(cover, target, cover.rect().to_f(), false);
+    let cover = if blurred { blur(base, src, dpr, size, Some(seed)) } else { pixelate(base, src, dpr, size, Some(seed)) };
+    match cover {
+        Some(cover) => p.draw_image(&cover, target, cover.rect().to_f(), false),
+        None => p.fill_rect(target, Color::BLACK),
+    }
 }
 
 // Pixelate and blur leave nothing exact behind to match: tools that read

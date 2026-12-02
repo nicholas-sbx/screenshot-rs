@@ -835,15 +835,19 @@ impl Overlay {
         let hover = self.hovered(st);
         let dim = self.dim(st);
         let hole = dim.and_then(|_| selection.or(hover.map(|h| self.window_outline(st, h.0, h.1))).map(|f| self.hole_rect(f)));
-        let drawn: Vec<&Shape> = self
+        let mut drawn: Vec<&Shape> = self
             .stacked()
             .into_iter()
             .chain(self.active.iter())
             .chain(self.selection.moving())
             .chain(self.foreign_live.iter())
             .chain(st.text_edit.iter().filter(|(o, _)| *o == self.index).map(|(_, s)| s))
-            .filter(|s| !st.drawings_hidden() && self.dev(s.bounds(), 2).intersects(&region))
+            .filter(|_| !st.drawings_hidden())
             .collect();
+        // A visible sampling effect can read lower shapes outside the damaged tile.
+        if !drawn.iter().any(|s| s.samples_picture() && self.dev(s.bounds(), 2).intersects(&region)) {
+            drawn.retain(|s| self.dev(s.bounds(), 2).intersects(&region));
+        }
         // 1. The picture, shaded outside the focus unless drawings come first.
         let shade_now = if drawn.is_empty() { dim } else { None };
         copy_background_parallel(target, region_local, &self.base, region, shade_now, hole);

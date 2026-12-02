@@ -2246,8 +2246,14 @@ impl Editor {
             p.scale_by(self.zoom, self.zoom);
             let (pw, ph) = picture_size(&self.image, self.dpr);
             p.clip_rect(Rect::new(0.0, 0.0, pw, ph));
-            for shape in self.active.iter().chain(self.selection.moving()).chain(self.text_edit.iter()) {
-                shape.paint(&mut p, &self.image, self.dpr);
+            let live = self.active.iter().chain(self.selection.moving()).chain(self.text_edit.iter());
+            if live.clone().any(Shape::samples_picture) {
+                let lower: Vec<_> = self.shapes.iter().filter(|(_, s)| !s.hidden).map(|(_, s)| s).collect();
+                crate::ui::shapes::paint_above(&mut p, &lower, live, &self.image, self.dpr);
+            } else {
+                for shape in live {
+                    shape.paint(&mut p, &self.image, self.dpr);
+                }
             }
         }
         if self.tool == Tool::Select {
@@ -2674,6 +2680,33 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(base.join("moved")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sampling_effects_preserve_the_cover_in_live_preview_and_export() {
+        for tool in [Tool::Magnify, Tool::Pixelate, Tool::Blur] {
+            let mut ed = editor();
+            let centre = at(&ed, 200.0, 150.0);
+            ed.set_tool(Tool::Solid);
+            ed.button(Button::Left, true, at(&ed, 5.0, 5.0), 0);
+            ed.pointer_motion(at(&ed, 395.0, 295.0), 0);
+            ed.button(Button::Left, false, at(&ed, 395.0, 295.0), 0);
+            let covered = ed.render().unwrap().pixel(200, 150);
+            assert_ne!(covered, ed.image.pixel(200, 150));
+
+            ed.set_tool(tool);
+            ed.button(Button::Left, true, at(&ed, 170.0, 120.0), 0);
+            let end = at(&ed, 230.0, 180.0);
+            ed.pointer_motion(end, 0);
+            let mut preview = Image::new(900, 600).unwrap();
+            let region = preview.rect();
+            ed.paint_canvas(&mut preview.canvas(), (0, 0), region);
+            assert_eq!(preview.pixel(centre.x as u32, centre.y as u32), covered, "{tool:?} preview");
+
+            ed.button(Button::Left, false, end, 0);
+            let export = ed.render().unwrap();
+            assert_eq!(export.pixel(200, 150), covered, "{tool:?} export");
+        }
     }
 
     #[test]
