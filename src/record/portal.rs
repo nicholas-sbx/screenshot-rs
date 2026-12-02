@@ -100,7 +100,8 @@ impl ScreenCast {
         portal::request_on(&cast.conn, SCREENCAST, "SelectSources", options, move |o| (path, o), CALL_WAIT, Some(cancelled))?.into_results()?;
         // This waits for the user when the desktop asks which screen to share.
         let path = session.clone();
-        let results = portal::request_on(&cast.conn, SCREENCAST, "Start", HashMap::new(), move |o| (path, "", o), START_WAIT, Some(cancelled))?.into_results()?;
+        let results =
+            portal::request_on(&cast.conn, SCREENCAST, "Start", HashMap::new(), move |o| (path, "", o), START_WAIT, Some(cancelled))?.into_results()?;
         type Stream = (u32, HashMap<String, OwnedVariant>);
         let streams: Vec<Stream> = results.get("streams").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<Stream>::try_from(v).ok()).unwrap_or_default();
         let (node, props) = streams.into_iter().next().ok_or_else(|| Failure::Failed("the screen-cast portal shared no screen".into()))?;
