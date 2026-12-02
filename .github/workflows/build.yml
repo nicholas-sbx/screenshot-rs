@@ -23,6 +23,7 @@ permissions:
 
 env:
   NFPM_VERSION: "2.43.0"
+  NFPM_DEB_SHA256: "4a4402f8f9ea87c669d6a62b333f8e268439974754dd886a01731ecaf9fa6d66"
   # (pinned: a new Rust's new lints can't break the build unannounced)
   RUST_VERSION: "1.99.0"
   CARGO_TERM_COLOR: always
@@ -36,7 +37,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       release: ${{ steps.v.outputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - id: v
@@ -57,12 +58,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo-audit
         run: cargo install cargo-audit --locked
       - name: Known vulnerabilities, unsound or unmaintained crates in Cargo.lock (RustSec)
@@ -72,7 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Faster apt
         run: |
           echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null 2>&1 || true
@@ -85,7 +86,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --check
       - name: Lint
@@ -100,7 +101,7 @@ jobs:
         run: timeout 300 ./tests/e2e.sh
       - name: End to end on a headless X server (the same, on X11)
         run: timeout 300 ./tests/e2e-x11.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: self-test-frames
@@ -116,7 +117,7 @@ jobs:
       # (pinned as RUST_VERSION is: cargo-fuzz needs a nightly)
       NIGHTLY: nightly-2026-10-17
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: System packages
         run: |
           sudo apt-get update -q
@@ -125,7 +126,7 @@ jobs:
         run: |
           rustup toolchain install "$NIGHTLY" --profile minimal
           cargo install cargo-fuzz --locked
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz
       - name: Build the targets
@@ -140,7 +141,7 @@ jobs:
             cargo "+$NIGHTLY" fuzz run "$t" "fuzz/corpus/$t" "${seeds[@]}" -- -max_total_time=60 -rss_limit_mb=2560 -timeout=20
             echo "::endgroup::"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: fuzz-artifacts
@@ -153,7 +154,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: System packages
         run: |
           sudo apt-get update -q
@@ -162,18 +163,20 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install nfpm
         run: |
-          curl -fsSL -o /tmp/nfpm.deb "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
-          sudo dpkg -i /tmp/nfpm.deb
+          deb="$RUNNER_TEMP/nfpm.deb"
+          curl -fsSL -o "$deb" "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
+          printf '%s  %s\n' "$NFPM_DEB_SHA256" "$deb" | sha256sum --check --strict
+          sudo dpkg -i "$deb"
       - name: Build the packages
         run: ./packaging/build-packages.sh
         env:
           VERSION: ${{ needs.version.outputs.version }}
       - name: The release binary passes its self-test
         run: ./target/release/flatshot-rs --self-test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packages
           path: dist/*
@@ -203,7 +206,7 @@ jobs:
           - image: mirror.gcr.io/library/archlinux:latest
             install: pacman -Syu --noconfirm && pacman -U --noconfirm ./dist/*.pkg.tar.zst
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packages
           path: dist
@@ -229,13 +232,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packages
           path: dist
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: v${{ needs.version.outputs.version }}
           name: Flatshot RS ${{ needs.version.outputs.version }}
@@ -259,7 +262,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packages
           path: dist
@@ -292,7 +295,7 @@ jobs:
           pacman -Sy --noconfirm flatshot-rs
           flatshot-rs --version
           flatshot-rs --self-test
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: pacman
           name: Pacman repository

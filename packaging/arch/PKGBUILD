@@ -28,7 +28,7 @@ optdepends=(
 options=('!lto')
 if [ -z "${FLATSHOT_SRC:-}" ]; then
     source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-    sha256sums=('SKIP')
+    sha256sums=('d12aa5f510ca20c7de59ac9c92d7766813de98c371913f8347ea933990ec336f')
 fi
 
 _src() {
