@@ -88,6 +88,7 @@ pub struct App {
     /// annotation editor windows
     editors: Vec<editor::EditorWin>,
     next_editor: u32,
+    opening_image: Option<editor::OpeningImage>,
     /// "Annotate an image…": the file dialog's answer
     open_dialog: Option<mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
     /// the settings window
@@ -305,6 +306,7 @@ impl App {
         self.poll_notifications();
         self.poll_editors();
         self.poll_open_dialog();
+        self.poll_opening_image();
         self.poll_clipboard_image();
         self.poll_settings();
         self.poll_recording();
@@ -523,6 +525,7 @@ fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoo
         next_pin: 0,
         editors: Vec::new(),
         next_editor: 0,
+        opening_image: None,
         open_dialog: None,
         settings: None,
         recording: None,

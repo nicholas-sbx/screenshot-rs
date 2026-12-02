@@ -107,6 +107,7 @@ impl App {
         !holding
             && !self.has_pins()
             && !self.has_editors()
+            && self.opening_image.is_none()
             && !self.has_settings()
             && !self.has_recent()
             && !self.is_recording()

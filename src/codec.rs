@@ -4,7 +4,9 @@
 //! through their reference tools when those are installed.
 
 use std::io::{Cursor, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::image::{Image, MAX_SIDE};
 
@@ -61,10 +63,16 @@ pub fn decode_file(path: &Path) -> Result<Image, String> {
         Some(Kind::Webp) => decode_webp(&bytes),
         Some(Kind::Gif) => decode_gif(&bytes),
         Some(Kind::Bmp) => decode_bmp(&bytes),
-        Some(Kind::Avif) => decode_with_tool(path, &[("avifdec", &[])]),
-        Some(Kind::Jxl) => decode_with_tool(path, &[("djxl", &[])]),
+        Some(Kind::Avif) => decode_with_tool(bytes, "avifdec", "avif", &["-j", "2"]),
+        Some(Kind::Jxl) => decode_with_tool(bytes, "djxl", "jxl", &["--num_threads=2"]),
         None => Err(format!("{} is not a picture Flatshot RS can open", path.display())),
     }
+}
+
+/// Backgrounds are decoded during painting. Use the in-process formats offered by the picker.
+pub(crate) fn decode_background(path: &Path) -> Result<Image, String> {
+    let bytes = crate::util::read_limited(path, MAX_FILE).map_err(|e| e.to_string())?;
+    decode_bytes(&bytes)
 }
 
 /// A picture from memory (a PNG, JPEG, WebP, GIF or BMP).
@@ -216,28 +224,65 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<Image, String> {
     Ok(img)
 }
 
-/// Decode with an external tool into a PNG in our private folder.
-fn decode_with_tool(path: &Path, tools: &[(&str, &[&str])]) -> Result<Image, String> {
-    for (tool, extra) in tools {
-        let Some(mut cmd) = crate::util::command(tool) else { continue };
-        let tmp = private_temp("png")?;
-        let status = cmd
-            .args(*extra)
-            .arg(path)
-            .arg(&tmp)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let result = match status {
-            Ok(s) if s.success() => crate::util::read_limited(&tmp, MAX_FILE).map_err(|e| e.to_string()).and_then(|b| decode_png(&b)),
-            Ok(s) => Err(format!("{tool} failed ({s})")),
-            Err(e) => Err(format!("{tool}: {e}")),
-        };
-        let _ = std::fs::remove_file(&tmp);
-        return result;
+/// Convert only the snapshot whose size and signature decode_file checked.
+fn decode_with_tool(bytes: Vec<u8>, tool: &str, ext: &str, args: &[&str]) -> Result<Image, String> {
+    let mut cmd = crate::util::command(tool).ok_or_else(|| format!("opening {ext} needs {tool}"))?;
+    cmd.args(args);
+    let dir = crate::ipc::runtime_dir().map_err(|e| e.to_string())?;
+    convert_snapshot(bytes, &mut cmd, ext, &dir).map_err(|e| format!("{tool}: {e}"))
+}
+
+struct ConversionDir(PathBuf);
+
+impl Drop for ConversionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    Err(format!("opening {} needs {}", path.display(), tools.iter().map(|t| t.0).collect::<Vec<_>>().join(" or ")))
+}
+
+fn convert_snapshot(bytes: Vec<u8>, cmd: &mut Command, ext: &str, parent: &Path) -> Result<Image, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = parent.join(format!("decode-{}", crate::util::random_hex(16)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    let dir = ConversionDir(dir);
+    let input = dir.0.join(format!("input.{ext}"));
+    let output = dir.0.join("output.png");
+    std::fs::write(&input, bytes).map_err(|e| e.to_string())?;
+    run_decoder(cmd.arg(input).arg(&output), Duration::from_secs(20))?;
+    let png = crate::util::read_limited(&output, MAX_FILE).map_err(|e| e.to_string())?;
+    decode_png(&png)
+}
+
+fn run_decoder(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    use std::os::unix::process::CommandExt;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: the child only reads and lowers resource limits before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            // Allow native decoder working buffers in addition to the final pixel buffer.
+            for (resource, cap) in [(Resource::As, 4 * MAX_BYTES as u64), (Resource::Fsize, MAX_FILE), (Resource::Core, 0)] {
+                let inherited = getrlimit(resource);
+                let ceiling = Some(inherited.current.unwrap_or(cap).min(cap));
+                setrlimit(resource, Rlimit { current: ceiling, maximum: ceiling })?;
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + timeout;
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("conversion failed ({status})")),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => break "conversion timed out".to_owned(),
+            Err(e) => break e.to_string(),
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(error)
 }
 
 /// A new file name in our private runtime folder.
@@ -400,6 +445,39 @@ mod tests {
         let qr = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/selftest-qr.png")).unwrap();
         let img = decode_png(&qr).unwrap();
         assert!(img.width() > 50);
+    }
+
+    #[test]
+    fn converts_checked_snapshot_and_cleans_up() {
+        // Stand in for the optional decoder with a copy of a known tiny PNG.
+        let png = encode_png(&Image::filled(2, 3, 0xff102030).unwrap(), false).unwrap();
+        let dir = std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let img = convert_snapshot(png, &mut Command::new("cp"), "avif", &dir).unwrap();
+        assert_eq!(img.size(), (2, 3));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires libavif and libjxl command-line tools; runs in CI"]
+    fn opens_avif_and_jxl_files() {
+        let dir = std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = ConversionDir(dir);
+        let input = dir.0.join("source.png");
+        let png = encode_png(&Image::filled(16, 16, 0xff102030).unwrap(), false).unwrap();
+        std::fs::write(&input, png).unwrap();
+        for (encoder, ext) in [("avifenc", "avif"), ("cjxl", "jxl")] {
+            let file = dir.0.join(format!("picture.{ext}"));
+            assert!(Command::new(encoder).arg(&input).arg(&file).status().unwrap().success());
+            assert_eq!(decode_file(&file).unwrap().size(), (16, 16));
+        }
+    }
+
+    #[test]
+    fn decoder_deadline_reaps_the_child() {
+        assert_eq!(run_decoder(Command::new("sleep").arg("1"), Duration::from_millis(5)), Err("conversion timed out".into()));
     }
 
     #[test]

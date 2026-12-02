@@ -31,6 +31,17 @@ pub struct EditorWin {
     image_dialog: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
 }
 
+pub(super) enum ImageAction {
+    Edit(PathBuf),
+    Pin { at: Option<IRect>, layout: Vec<(String, IRect, f64)> },
+}
+
+pub(super) struct OpeningImage {
+    path: PathBuf,
+    action: ImageAction,
+    result: mpsc::Receiver<Result<Image, String>>,
+}
+
 struct EditorPaint<'a>(&'a mut Editor);
 
 impl Painted for EditorPaint<'_> {
@@ -72,17 +83,55 @@ fn save_filters(current: &Path) -> (Vec<(String, Vec<String>)>, usize) {
 }
 
 impl App {
-    /// Open `path` in a new editor window. Save writes back to it (or to
-    /// `save_to`). False if it isn't a picture that can be read.
     pub(super) fn open_editor(&mut self, path: &Path, save_to: Option<PathBuf>) -> bool {
-        let image = match crate::codec::decode_file(path) {
-            Ok(img) => img,
+        self.load_image(path, ImageAction::Edit(save_to.unwrap_or_else(|| path.to_path_buf())))
+    }
+
+    pub(super) fn load_image(&mut self, path: &Path, action: ImageAction) -> bool {
+        if self.opening_image.is_some() {
+            self.report_failure("Opening a picture", "Please wait for the current picture to finish loading.");
+            return false;
+        }
+        let (tx, result) = mpsc::channel();
+        let source = path.to_owned();
+        let waker = self.waker.clone();
+        let worker = std::thread::Builder::new().name("flatshot-open-image".into()).spawn(move || {
+            let _ = tx.send(crate::codec::decode_file(&source));
+            waker();
+        });
+        if let Err(e) = worker {
+            self.report_failure("Can't open picture", &e.to_string());
+            return false;
+        }
+        self.opening_image = Some(OpeningImage { path: path.to_owned(), action, result });
+        true
+    }
+
+    pub(super) fn poll_opening_image(&mut self) {
+        let Some(job) = &self.opening_image else { return };
+        let result = match job.result.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the image worker stopped".into()),
+        };
+        let job = self.opening_image.take().unwrap();
+        let opened = match result {
+            Ok(image) => match job.action {
+                ImageAction::Edit(target) => self.open_editor_on(image, target),
+                ImageAction::Pin { at, layout } => {
+                    let now: Vec<_> = self.dpy.monitors().into_iter().map(|m| (m.name, m.rect, m.scale as f64)).collect();
+                    self.pin(Arc::new(image), at.filter(|_| now == layout), at.map(|a| (a.w as u32, a.h as u32)));
+                    true
+                }
+            },
             Err(e) => {
-                self.report_failure("Can't annotate that", &format!("{}: {e}", path.display()));
-                return false;
+                self.report_failure("Can't open picture", &format!("{}: {e}", job.path.display()));
+                false
             }
         };
-        self.open_editor_on(image, save_to.unwrap_or_else(|| path.to_path_buf()))
+        if !opened && self.one_shot {
+            self.ended(2);
+        }
     }
 
     /// An editor window for `image`, saved to `target`.

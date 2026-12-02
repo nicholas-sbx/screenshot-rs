@@ -666,13 +666,7 @@ impl App {
     fn pin_file(&mut self, token: u64) {
         let Some(t) = self.tray.targets.get(&token) else { return };
         let (path, at, layout) = (t.path.clone(), t.at, t.layout.clone());
-        let image = match crate::codec::decode_file(&path) {
-            Ok(img) => img,
-            Err(e) => return crate::warn!("can't pin {}: {e}", path.display()),
-        };
-        let now: Vec<(String, IRect, f64)> = self.dpy.monitors().into_iter().map(|m| (m.name, m.rect, m.scale as f64)).collect();
-        let same = at.is_some() && now == layout;
-        self.pin(std::sync::Arc::new(image), at.filter(|_| same), at.map(|a| (a.w as u32, a.h as u32)));
+        self.load_image(&path, super::editor::ImageAction::Pin { at, layout });
     }
 
     /// Quit (saving a recording first) and start again: picks up an

@@ -246,7 +246,7 @@ pub fn backdrop(img: &Image, style: &Style, scale: f32) -> Result<(Image, IPoint
             let mut p = Painter::new(out.pixmap_mut(), 1.0);
             p.fill_rect(Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32), Color::rgba(0, 0, 0, 40));
         }
-        "image" => match (!style.image.is_empty()).then(|| crate::codec::decode_file(std::path::Path::new(&style.image))) {
+        "image" => match (!style.image.is_empty()).then(|| crate::codec::decode_background(std::path::Path::new(&style.image))) {
             Some(Ok(picture)) => out = cover(&picture, size)?,
             // (gone, or unreadable: a gradient instead)
             _ => {
