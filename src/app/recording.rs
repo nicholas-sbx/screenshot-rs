@@ -1284,7 +1284,7 @@ impl App {
         let mut target = None;
         if !self.one_shot {
             note.actions = [("default", "Open"), ("open", "Open"), ("folder", "Show in folder")].iter().map(|(k, l)| (k.to_string(), l.to_string())).collect();
-            target = Some(NoteTarget { path: path.to_path_buf(), at: None, layout: Vec::new() });
+            target = Some(NoteTarget { _temporary: None, path: path.to_path_buf(), at: None, layout: Vec::new() });
         }
         self.notify_with(note, target);
     }

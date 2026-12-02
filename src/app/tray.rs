@@ -51,6 +51,8 @@ pub enum Event {
 
 /// What a notification's buttons act on.
 pub struct NoteTarget {
+    /// Hold the capture while its notification has live actions.
+    pub _temporary: Option<std::sync::Arc<std::fs::File>>,
     pub path: PathBuf,
     /// where it was captured (global logical pixels)
     pub at: Option<IRect>,

@@ -37,6 +37,7 @@ fn main() -> std::process::ExitCode {
             if args.quit {
                 return std::process::ExitCode::SUCCESS;
             }
+            flatshot::temporary::start_cleanup(args.tray);
             // Ctrl+C and logging out as events: a recording is saved first.
             flatshot::signals::take();
             let code = if args.tray {

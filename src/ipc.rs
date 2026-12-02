@@ -24,6 +24,17 @@ fn uid() -> u32 {
 /// Our private runtime folder: created if missing, and checked to be ours
 /// and closed to others if it exists.
 pub fn runtime_dir() -> io::Result<PathBuf> {
+    let mut last = io::Error::other("no runtime folder");
+    for dir in runtime_candidates() {
+        match fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).and_then(|()| secure_dir(&dir)) {
+            Ok(()) => return Ok(dir),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+pub(crate) fn runtime_candidates() -> Vec<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute());
     let mut candidates = Vec::new();
     if let Some(b) = base.filter(|b| secure_dir(b).is_ok()) {
@@ -33,18 +44,11 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
     // there first; then (as every Flatshot of ours concludes alike) the cache.
     candidates.push(std::env::temp_dir().join(format!("{}-{}.run", crate::APP_ID, uid())));
     candidates.push(crate::config::cache_home().join(crate::APP_ID).join("run"));
-    let mut last = io::Error::other("no runtime folder");
-    for dir in candidates {
-        match fs::DirBuilder::new().mode(0o700).recursive(true).create(&dir).and_then(|()| secure_dir(&dir)) {
-            Ok(()) => return Ok(dir),
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
+    candidates
 }
 
 /// A real folder (not a link), owned by us, that nobody else can use.
-fn secure_dir(dir: &std::path::Path) -> io::Result<()> {
+pub(crate) fn secure_dir(dir: &std::path::Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     if !meta.file_type().is_dir() {
         return Err(io::Error::other(format!("{} is not a folder", dir.display())));
