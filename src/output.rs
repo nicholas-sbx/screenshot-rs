@@ -2,9 +2,15 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RenameFlags};
+
+/// New capture folders are private. Existing user-selected folders keep their permissions.
+pub(crate) fn create_media_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
 
 pub struct SaveTarget {
     pub path: PathBuf,
@@ -37,7 +43,7 @@ impl SaveTarget {
 
     pub fn create_output(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            create_media_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         Self::output(path)
     }

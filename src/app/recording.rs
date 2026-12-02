@@ -8,7 +8,7 @@
 //! (GNOME) the bar is a small window wherever the desktop puts it.
 
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -214,8 +214,11 @@ fn clear_leftovers(base: &Path) {
 /// never over another file. Within a filesystem it's renamed; else copied.
 fn place(src: &Path, target: &Path) -> Result<PathBuf, String> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    // Encoders choose their own file modes inside our private staging folder.
+    // Tighten the mode before a rename can expose the inode at its final name.
+    fs::set_permissions(src, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", src.display()))?;
     if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::output::create_media_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Recording".into());
     let ext = target.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -226,7 +229,7 @@ fn place(src: &Path, target: &Path) -> Result<PathBuf, String> {
             Err(rustix::io::Errno::EXIST) => continue,
             Err(_) => {
                 // Another filesystem (or one without no-replace renames): copied.
-                let out = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&candidate);
+                let out = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&candidate);
                 let mut out = match out {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1338,4 +1341,24 @@ fn save_thumbnail(thumb: &Image, video: &Path) -> Option<PathBuf> {
     let path = folder.join(format!("{stem}.png"));
     let _ = fs::remove_file(&path);
     deliver::write_unique(&path, &png).ok()
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn finished_recording_is_private() {
+        let dir = std::env::temp_dir().join(format!("flatshot-place-{}", util::random_hex(8)));
+        crate::output::create_media_dir(&dir).unwrap();
+        let src = dir.join("staged.mp4");
+        fs::write(&src, b"video").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644)).unwrap();
+        let dest = dir.join("captures").join("recording.mp4");
+        assert_eq!(place(&src, &dest).unwrap(), dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"video");
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(dest.parent().unwrap()).unwrap().permissions().mode() & 0o077, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -384,7 +384,7 @@ impl App {
                 "annotate-clipboard" => self.annotate_clipboard(None),
                 "folder" => {
                     let folder = crate::template::base_folder(&config::load().save_dir);
-                    let _ = std::fs::create_dir_all(&folder);
+                    let _ = crate::output::create_media_dir(&folder);
                     crate::deliver::open_file(&folder);
                 }
                 "settings" => self.show_settings(),
