@@ -115,10 +115,7 @@ pub fn save(image: &Image, cfg: &Config, explicit: Option<&str>, shot: &Shot) ->
         let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
         let format = if ext.is_empty() { "png" } else { writable(&ext) };
         let bytes = codec::encode(image, format, quality)?;
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        std::fs::write(&path, &bytes).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        crate::output::SaveTarget::create_output(&path)?.write(&bytes)?;
         return Ok((path, bytes, format));
     }
     let format = writable(&cfg.format);
