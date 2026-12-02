@@ -221,8 +221,81 @@ jobs:
           test -f /usr/share/icons/hicolor/scalable/apps/flatshot-rs.svg
           flatshot-rs --self-test
 
+  signed-repo:
+    needs: [version, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: mirror.gcr.io/library/archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+      - name: Install signing tools
+        run: pacman -Syu --noconfirm --needed gnupg
+      - name: Sign repository and packages
+        env:
+          RELEASE: ${{ needs.version.outputs.release }}
+          PACMAN_GPG_KEY: ${{ needs.version.outputs.release == 'true' && secrets.PACMAN_GPG_KEY || '' }}
+          RELEASE_FINGERPRINT: ${{ vars.PACMAN_GPG_FINGERPRINT }}
+        run: |
+          set -eu -o pipefail
+          export GNUPGHOME="$(mktemp -d)"
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          if [[ "$RELEASE" == true ]]; then
+            : "${PACMAN_GPG_KEY:?Set the PACMAN_GPG_KEY signing secret}"
+            [[ "$RELEASE_FINGERPRINT" =~ ^([A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$ ]] || {
+              echo "::error::Set PACMAN_GPG_FINGERPRINT to the full primary fingerprint"
+              exit 1
+            }
+            printf '%s\n' "$PACMAN_GPG_KEY" | gpg --batch --import
+            key="${RELEASE_FINGERPRINT^^}"
+          else
+            gpg --batch --passphrase '' --quick-generate-key 'Flatshot ephemeral CI' ed25519 sign 1d
+            key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" && !key { key=$10 } END { print key }')
+          fi
+          unset PACMAN_GPG_KEY
+          mkdir repo
+          cp dist/*.pkg.tar.zst repo/
+          cd repo
+          # Publishing exactly one certificate also allows clients to check the fingerprint.
+          gpg --batch --armor --export "$key" > flatshot-rs-signing-key.asc
+          actual=$(gpg --batch --show-keys --with-colons flatshot-rs-signing-key.asc | awk -F: '$1 == "fpr" && !key { key=$10 } END { print key }')
+          [[ -n "$key" && "$actual" == "$key" ]]
+          for pkg in ./*.pkg.tar.zst; do
+            gpg --batch --local-user "$key" --detach-sign "$pkg"
+          done
+          repo-add --include-sigs --sign --key "$key" flatshot-rs.db.tar.gz ./*.pkg.tar.zst
+          # GitHub release assets must contain the bytes pacman requests, not symlinks.
+          for file in flatshot-rs.db flatshot-rs.files; do
+            rm -f "$file" "$file.sig"
+            cp "$file.tar.gz" "$file"
+            cp "$file.tar.gz.sig" "$file.sig"
+          done
+          echo "Package signing fingerprint: $key" >> "$GITHUB_STEP_SUMMARY"
+          echo "PACMAN_SIGNER=$key" >> "$GITHUB_ENV"
+      - name: Install through pacman with mandatory trusted signatures
+        run: |
+          set -eu -o pipefail
+          pacman-key --init
+          pacman-key --add repo/flatshot-rs-signing-key.asc
+          pacman-key --lsign-key "$PACMAN_SIGNER"
+          printf '\n[flatshot-rs]\nSigLevel = Required TrustedOnly\nServer = file://%s/repo\n' "$PWD" >> /etc/pacman.conf
+          pacman -Syu --noconfirm flatshot-rs
+          flatshot-rs --version
+          flatshot-rs --self-test
+      - uses: actions/upload-artifact@v4
+        if: needs.version.outputs.release == 'true'
+        with:
+          name: signed-pacman-repository
+          path: repo/*
+          if-no-files-found: error
+
   release:
-    needs: [version, audit, test, packages, install]
+    needs: [version, audit, test, packages, install, signed-repo]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -233,6 +306,12 @@ jobs:
         with:
           name: packages
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-pacman-repository
+          path: repo
+      - name: Include Arch package signature
+        run: cp repo/*.pkg.tar.zst.sig dist/
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
@@ -244,54 +323,17 @@ jobs:
           files: dist/*
 
   pacman-repo:
-    # A pacman repository on the fixed "pacman" release, updated by each
-    # release:
-    #   [flatshot-rs]
-    #   SigLevel = Optional TrustAll
-    #   Server = https://github.com/<owner>/<repo>/releases/download/pacman
-    # With a PACMAN_GPG_KEY secret (an armored private key), the packages
-    # and the database are signed too.
-    needs: [version, release]
+    needs: [version, release, signed-repo]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    container: mirror.gcr.io/library/archlinux:latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: packages
-          path: dist
-      - name: Build the repository database
-        env:
-          PACMAN_GPG_KEY: ${{ secrets.PACMAN_GPG_KEY }}
-        run: |
-          pacman -Syu --noconfirm --needed gnupg
-          mkdir repo
-          cp dist/*.pkg.tar.zst repo/
-          cd repo
-          sign=()
-          if [ -n "${PACMAN_GPG_KEY:-}" ]; then
-            printf '%s\n' "$PACMAN_GPG_KEY" | gpg --batch --import
-            key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
-            for p in ./*.pkg.tar.zst; do gpg --batch --yes --detach-sign --local-user "$key" "$p"; done
-            sign=(--sign --key "$key")
-          fi
-          repo-add "${sign[@]}" flatshot-rs.db.tar.gz ./*.pkg.tar.zst
-          # Release assets can't be links: real copies under the names pacman asks for.
-          for f in flatshot-rs.db flatshot-rs.files; do
-            rm -f "$f" "$f.sig"
-            cp "$f.tar.gz" "$f"
-            [ -f "$f.tar.gz.sig" ] && cp "$f.tar.gz.sig" "$f.sig"
-          done
-          ls -l
-      - name: Install from the repository with pacman
-        run: |
-          printf '\n[flatshot-rs]\nSigLevel = Optional TrustAll\nServer = file://%s/repo\n' "$PWD" >> /etc/pacman.conf
-          pacman -Sy --noconfirm flatshot-rs
-          flatshot-rs --version
-          flatshot-rs --self-test
+          name: signed-pacman-repository
+          path: repo
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: pacman
@@ -299,13 +341,7 @@ jobs:
           prerelease: true
           make_latest: false
           body: |
-            Flatshot RS's pacman repository. Add this to `/etc/pacman.conf`:
-
-            ```ini
-            [flatshot-rs]
-            SigLevel = Optional TrustAll
-            Server = https://github.com/${{ github.repository }}/releases/download/pacman
-            ```
-
-            Then `sudo pacman -Sy flatshot-rs`. New versions arrive with `sudo pacman -Syu`.
+            The Flatshot RS Arch repository signs its database and packages.
+            Follow the [key verification and installation instructions](https://github.com/${{ github.repository }}/blob/v${{ needs.version.outputs.version }}/README.md#arch-pacman-repository).
+            Existing subscribers must import the verified key and update their SigLevel before upgrading.
           files: repo/*

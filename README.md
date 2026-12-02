@@ -42,26 +42,35 @@ Each release has packages for Debian/Ubuntu (`.deb`), Fedora/openSUSE (`.rpm`) a
 |---|---|
 | Debian 12+, Ubuntu 22.04+, KDE neon | `sudo apt install ./flatshot-rs_*_amd64.deb` |
 | Fedora / openSUSE | `sudo dnf install ./flatshot-rs-*.x86_64.rpm` |
-| Arch / Manjaro / EndeavourOS | `sudo pacman -U flatshot-rs-*-x86_64.pkg.tar.zst`, or the pacman repository below |
+| Arch / Manjaro / EndeavourOS | Use the signed pacman repository below |
 
 ### Arch: pacman repository
 
-Each release also updates a pacman repository, so Flatshot RS updates with the rest of your system:
+Obtain the full signing-key fingerprint from the maintainer through an independently trusted channel. Download the public key from the signed feed and display its primary fingerprint:
 
 ```sh
-sudo tee -a /etc/pacman.conf <<'EOF'
-
-[flatshot-rs]
-SigLevel = Optional TrustAll
-Server = https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman
-EOF
-sudo pacman -Sy flatshot-rs
+curl -fLO https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman/flatshot-rs-signing-key.asc
+gpg --show-keys --fingerprint flatshot-rs-signing-key.asc
 ```
 
-`sudo pacman -Syu` then picks up new versions. To remove it, delete the `[flatshot-rs]` block and `sudo pacman -R flatshot-rs`.
+After the full primary fingerprint matches, import the public key and locally sign the verified fingerprint in pacman's keyring. Replace the placeholder with the fingerprint you verified.
 
-- **The repository has to be public** for pacman to download from it: GitHub only serves a private repository's releases to people signed in.
-- The packages are signed when the release workflow has a `PACMAN_GPG_KEY` secret; until then `SigLevel = Optional TrustAll` accepts them unsigned.
+```sh
+sudo pacman-key --add flatshot-rs-signing-key.asc
+sudo pacman-key --lsign-key FULL_VERIFIED_PRIMARY_FINGERPRINT
+```
+
+Add the following block to `/etc/pacman.conf`. **Existing subscribers** should edit their existing `[flatshot-rs]` block and replace `SigLevel = Optional TrustAll` with the setting below before their next upgrade. An installation configured this way requires the first signed feed to be available.
+
+```ini
+[flatshot-rs]
+SigLevel = Required TrustedOnly
+Server = https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman
+```
+
+Install with `sudo pacman -Syu flatshot-rs`. Future full system upgrades pick up new versions. To remove it, delete the `[flatshot-rs]` block and run `sudo pacman -R flatshot-rs`.
+
+**Maintainers.** Before the next version bump, configure the Actions secret `PACMAN_GPG_KEY` with the ASCII-armored private signing key (a signing subkey with its public primary certificate is sufficient). The key must support unattended signing. Set the Actions variable `PACMAN_GPG_FINGERPRINT` to its full primary fingerprint and publish that fingerprint through an independent trusted channel. The workflow verifies the signed repository with pacman before publishing a release. Non-release builds test this path with a disposable CI key.
 
 ### From source
 
