@@ -819,7 +819,7 @@ pub fn spawn(argv: &[String], stream: Option<&OwnedFd>, stdout: Stdio, stderr: S
             if libc::getppid() != parent {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
-            util::cloexec_from(STREAM_FD as u32);
+            util::cloexec_from(STREAM_FD as u32)?;
             match raw {
                 Some(fd) if fd == STREAM_FD => {
                     // (already there: just kept open across exec)

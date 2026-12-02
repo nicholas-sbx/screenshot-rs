@@ -192,7 +192,7 @@ impl ScreenCast {
         let fd: OwnedFd = fd.into();
         // (D-Bus hands descriptors over without close-on-exec: no program
         // started but the recorder may have this one)
-        let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC).map_err(|e| format!("marking the screen cast stream close-on-exec: {e}"))?;
         Ok(fd)
     }
 
