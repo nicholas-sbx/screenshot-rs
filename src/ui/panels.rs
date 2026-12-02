@@ -11,6 +11,7 @@ use crate::render::Painter;
 use crate::render::paint::{Align, Pen, sk};
 use crate::render::text::{self, MEDIUM};
 use crate::render::theme::{self, Color};
+use crate::ui::shapes::TextMeasure;
 use crate::ui::textedit::{KeyResult, TextEdit};
 use crate::ui::widgets::{Item, Look, Pointer, layout_row, paint_item, paint_panel};
 use crate::util;
@@ -143,7 +144,7 @@ impl LineEdit {
     /// Keep the caret in view.
     fn follow(&mut self) {
         let inner = self.rect.w - 18.0;
-        let caret = text::width(&self.edit.text[..self.edit.cursor], self.font);
+        let caret = self.edit.x_of(0, self.edit.cursor, &TextMeasure(self.font));
         if caret - self.scroll > inner {
             self.scroll = caret - inner;
         } else if caret < self.scroll {
@@ -158,12 +159,12 @@ impl LineEdit {
     /// Where the caret is drawn.
     pub fn caret_rect(&self) -> Rect {
         let m = text::metrics(self.font);
-        let cx = self.text_x() + text::width(&self.edit.text[..self.edit.cursor], self.font);
+        let cx = self.text_x() + self.edit.x_of(0, self.edit.cursor, &TextMeasure(self.font));
         Rect::new(cx.round(), self.rect.y + (self.rect.h - m.height) / 2.0, 1.0, m.height)
     }
 
     pub fn index_at(&self, x: f32) -> usize {
-        let m = |s: &str| text::width(s, self.font);
+        let m = TextMeasure(self.font);
         self.edit.col_at(0, x - self.text_x(), &m)
     }
 
@@ -180,8 +181,7 @@ impl LineEdit {
     }
 
     pub fn key(&mut self, press: &KeyPress) -> KeyResult {
-        let font = self.font;
-        let m = move |s: &str| text::width(s, font);
+        let m = TextMeasure(self.font);
         let r = self.edit.key(press, &m);
         self.follow();
         r
@@ -198,9 +198,9 @@ impl LineEdit {
         let x = self.text_x();
         if self.focused && self.edit.has_selection() {
             let (a, b) = self.edit.selection();
-            let x0 = text::width(&self.edit.text[..a], self.font);
-            let x1 = text::width(&self.edit.text[..b], self.font);
-            p.fill_rect(Rect::new(x + x0, baseline - m.ascent, x1 - x0, m.height), c.hover);
+            let x0 = self.edit.x_of(0, a, &TextMeasure(self.font));
+            let x1 = self.edit.x_of(0, b, &TextMeasure(self.font));
+            p.fill_rect(Rect::new(x + x0.min(x1), baseline - m.ascent, (x1 - x0).abs(), m.height), c.hover);
         }
         if self.edit.text.is_empty() && !self.placeholder.is_empty() {
             p.draw_text_at(Point::new(x, baseline), &self.placeholder, self.font, c.muted);

@@ -28,6 +28,9 @@ pub struct TextEdit {
     pub max_chars: usize,
 }
 
+const ANNOTATION_CHARS: usize = 4096;
+const HISTORY_BYTES: usize = 256 * 1024;
+
 /// What a key did to the text.
 #[derive(Clone, Debug, PartialEq)]
 pub enum KeyResult {
@@ -47,6 +50,15 @@ pub enum KeyResult {
 pub trait Measure {
     /// The width of `s` (one line).
     fn width(&self, s: &str) -> f32;
+
+    fn caret_stops(&self, line: &str, visit: &mut dyn FnMut(usize, f32)) {
+        let mut x = 0.0;
+        visit(0, x);
+        for (offset, grapheme) in line.grapheme_indices(true) {
+            x += self.width(grapheme);
+            visit(offset + grapheme.len(), x);
+        }
+    }
 }
 
 impl<F: Fn(&str) -> f32> Measure for F {
@@ -58,6 +70,12 @@ impl<F: Fn(&str) -> f32> Measure for F {
 impl TextEdit {
     pub fn new(text: &str) -> TextEdit {
         TextEdit { text: text.to_string(), cursor: text.len(), anchor: text.len(), ..Default::default() }
+    }
+
+    pub fn annotation(text: &str) -> TextEdit {
+        let mut edit = TextEdit { max_chars: ANNOTATION_CHARS, ..Default::default() };
+        edit.set_text(text);
+        edit
     }
 
     pub fn single_line(text: &str, max_chars: usize) -> TextEdit {
@@ -133,12 +151,26 @@ impl TextEdit {
         self.boundary(start + col.min(line.len()))
     }
 
+    fn push_history(history: &mut Vec<(String, usize)>, text: &str, cursor: usize) {
+        let mut bytes = text.len();
+        let keep = history
+            .iter()
+            .rev()
+            .take(199)
+            .take_while(|entry| {
+                bytes = bytes.saturating_add(entry.0.len());
+                bytes <= HISTORY_BYTES
+            })
+            .count();
+        history.drain(..history.len() - keep);
+        if text.len() <= HISTORY_BYTES {
+            history.push((text.to_owned(), cursor));
+        }
+    }
+
     fn snapshot(&mut self, typing: bool) {
         if !(typing && self.typing) {
-            self.undo.push((self.text.clone(), self.cursor));
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
+            Self::push_history(&mut self.undo, &self.text, self.cursor);
         }
         self.redo.clear();
         self.typing = typing;
@@ -146,21 +178,13 @@ impl TextEdit {
 
     /// Type `s` over the selection.
     pub fn insert(&mut self, s: &str) {
-        let s: String = if self.single_line { s.replace(['\n', '\r'], " ") } else { s.to_string() };
-        if s.is_empty() {
-            return;
-        }
         self.clamp();
         let (a, b) = self.selection();
-        let mut s = s;
-        if self.max_chars > 0 {
-            let room = self.max_chars.saturating_sub(self.text.chars().count() - self.text[a..b].chars().count());
-            if s.chars().count() > room {
-                s = s.chars().take(room).collect();
-                if s.is_empty() {
-                    return;
-                }
-            }
+        let room =
+            if self.max_chars == 0 { usize::MAX } else { self.max_chars.saturating_sub(self.text[..a].chars().count() + self.text[b..].chars().count()) };
+        let s: String = s.chars().take(room).map(|c| if self.single_line && matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
+        if s.is_empty() {
+            return;
         }
         let typing = s != " " && s != "\n" && s.chars().count() == 1;
         self.snapshot(typing);
@@ -198,7 +222,7 @@ impl TextEdit {
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.text = text.to_string();
+        self.text = if self.max_chars > 0 { text.chars().take(self.max_chars).collect() } else { text.to_owned() };
         self.cursor = self.text.len();
         self.anchor = self.cursor;
     }
@@ -230,7 +254,7 @@ impl TextEdit {
     pub fn undo_edit(&mut self, redo: bool) -> bool {
         let (source, target) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some((text, cursor)) = source.pop() else { return false };
-        target.push((self.text.clone(), self.cursor));
+        Self::push_history(target, &self.text, self.cursor);
         self.text = text;
         self.cursor = cursor.min(self.text.len());
         self.anchor = self.cursor;
@@ -243,15 +267,14 @@ impl TextEdit {
         let lines = self.lines();
         let line = lines.get(row).copied().unwrap_or("");
         let mut best = 0;
-        let mut best_d = x.abs();
-        for (b, g) in line.grapheme_indices(true) {
-            let end = b + g.len();
-            let d = (m.width(&line[..end]) - x).abs();
-            if d < best_d {
-                best = end;
-                best_d = d;
+        let mut best_d = f32::INFINITY;
+        m.caret_stops(line, &mut |offset, position| {
+            let distance = (position - x).abs();
+            if distance < best_d {
+                best = offset;
+                best_d = distance;
             }
-        }
+        });
         best
     }
 
@@ -259,7 +282,13 @@ impl TextEdit {
     pub fn x_of(&self, row: usize, col: usize, m: &dyn Measure) -> f32 {
         let lines = self.lines();
         let line = lines.get(row).copied().unwrap_or("");
-        m.width(&line[..col.min(line.len())])
+        let mut x = 0.0;
+        m.caret_stops(line, &mut |offset, position| {
+            if offset == col.min(line.len()) {
+                x = position;
+            }
+        });
+        x
     }
 
     /// A key while typing.
@@ -383,7 +412,10 @@ impl TextEdit {
 
     /// Text from the clipboard, as Python's paste cleaned it.
     pub fn paste(&mut self, clip: &str) {
-        let s = clip.replace("\r\n", "\n").replace('\t', "    ");
+        // CRLF is the only normalization that contracts its input.
+        let limit = self.max_chars.saturating_mul(2);
+        let end = if limit == 0 { clip.len() } else { clip.char_indices().nth(limit).map_or(clip.len(), |(byte, _)| byte) };
+        let s = clip[..end].replace("\r\n", "\n").replace('\t', "    ");
         self.insert(&s);
     }
 }
@@ -461,6 +493,21 @@ mod tests {
         t.place(3, false);
         t.key(&press(key::BACKSPACE, 0, ""), &w);
         assert_eq!((t.text.as_str(), t.cursor), ("\u{600}z", 0));
+    }
+
+    #[test]
+    fn annotation_limit_allows_replacing_a_selection() {
+        let mut edit = TextEdit::annotation("");
+        assert_eq!(edit.max_chars, ANNOTATION_CHARS);
+        edit.max_chars = 4;
+        edit.paste("猫a\r\nbc");
+        assert_eq!(edit.text, "猫a\nb");
+        edit.place(0, false);
+        edit.place("猫".len(), true);
+        edit.insert("字語");
+        assert_eq!(edit.text, "字a\nb");
+        assert!(edit.undo_edit(false));
+        assert_eq!(edit.text, "猫a\nb");
     }
 
     #[test]

@@ -315,7 +315,7 @@ impl Shape {
 
     pub fn text(pos: Point, color: Color, size: usize, style: TextStyle) -> Shape {
         Shape {
-            kind: Kind::Text(TextShape { pos, edit: TextEdit::default(), editing: true, style, original: None }),
+            kind: Kind::Text(TextShape { pos, edit: TextEdit::annotation(""), editing: true, style, original: None }),
             color,
             size,
             hidden: false,
@@ -1093,6 +1093,12 @@ impl Measure for TextMeasure {
     fn width(&self, s: &str) -> f32 {
         text::width(s, self.0)
     }
+
+    fn caret_stops(&self, line: &str, visit: &mut dyn FnMut(usize, f32)) {
+        for &(offset, x) in &text::shape(line, self.0).caret_stops {
+            visit(offset, x);
+        }
+    }
 }
 
 /// The text's box (at least a caret's width when empty).
@@ -1137,7 +1143,7 @@ impl TextShape {
 /// it, so undo can bring the original back.
 pub fn copy_for_editing(s: &Shape, index: usize) -> Option<Shape> {
     let t = s.as_text()?;
-    let mut edit = TextEdit::new(&t.edit.text);
+    let mut edit = TextEdit::annotation(&t.edit.text);
     edit.place(edit.text.len(), false);
     Some(Shape {
         kind: Kind::Text(TextShape { pos: t.pos, edit, editing: true, style: t.style, original: Some((t.edit.text.clone(), t.pos, s.color, s.size)) }),
@@ -1205,7 +1211,7 @@ fn paint_text(p: &mut Painter<'_>, t: &TextShape, color: Color, size: usize) {
             for (r, line) in lines.iter().enumerate().take(rb + 1).skip(ra) {
                 let x0 = t.edit.x_of(r, if r == ra { ca } else { 0 }, &measure);
                 let x1 = t.edit.x_of(r, if r == rb { cb } else { line.len() }, &measure) + if r == rb { 0.0 } else { m.avg_char_width / 2.0 };
-                p.fill_rect(Rect::new(t.pos.x + x0, t.pos.y + r as f32 * m.line_spacing, x1 - x0, m.height), shade);
+                p.fill_rect(Rect::new(t.pos.x + x0.min(x1), t.pos.y + r as f32 * m.line_spacing, (x1 - x0).abs(), m.height), shade);
             }
         }
     }
