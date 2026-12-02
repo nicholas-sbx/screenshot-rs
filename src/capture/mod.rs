@@ -10,6 +10,7 @@ pub mod tools;
 
 use std::sync::Arc;
 
+use crate::desktop::portal::Failure;
 use crate::geom::{IPoint, IRect};
 use crate::image::Image;
 
@@ -77,11 +78,13 @@ pub fn backend_order(preferred: &str, has_screencopy: bool) -> Vec<&'static str>
 
 /// Take the pictures with `backend` (anything but screencopy, which goes
 /// through the Wayland connection). Blocks: run it off the event loop.
-pub fn grab(backend: &str, plan: &Plan) -> Result<Vec<Grabbed>, String> {
+pub fn grab(backend: &str, plan: &Plan) -> Result<Vec<Grabbed>, Failure> {
     match backend {
         "x11" => crate::x11::capture::grab(plan),
         "kwin" => grab_kwin(plan),
-        "portal" => split_all(plan, |_| portal::screenshot()),
+        // There is no cursor option on the screenshot portal. One request
+        // avoids a second permission dialog for the same overlay.
+        "portal" => split(plan, portal::screenshot()?, plan.cursor && !plan.both),
         "grim" | "spectacle" | "gnome-screenshot" => {
             // grim can be asked twice at once; the others once (no switch).
             let plan = if plan.both && backend != "grim" { Plan { both: false, cursor: false, ..plan.clone() } } else { plan.clone() };
@@ -89,6 +92,7 @@ pub fn grab(backend: &str, plan: &Plan) -> Result<Vec<Grabbed>, String> {
         }
         other => Err(format!("unknown capture backend {other}")),
     }
+    .map_err(Failure::Failed)
 }
 
 fn grab_kwin(plan: &Plan) -> Result<Vec<Grabbed>, String> {

@@ -26,6 +26,29 @@ pub enum Answer {
     Cancelled,
 }
 
+/// A cancelled desktop request ends the capture. Other failures can try a fallback.
+#[derive(Debug)]
+pub enum Failure {
+    /// the user said no in the desktop's dialog
+    Cancelled,
+    Failed(String),
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Failure {
+        Failure::Failed(s)
+    }
+}
+
+impl Answer {
+    pub fn into_results(self) -> Result<HashMap<String, OwnedVariant>, Failure> {
+        match self {
+            Self::Done(results) => Ok(results),
+            Self::Cancelled => Err(Failure::Cancelled),
+        }
+    }
+}
+
 /// Call `method` of the portal interface `iface` and wait (up to `wait`)
 /// for its answer. `body` makes the call's arguments from the options,
 /// which have the request's token in them.
