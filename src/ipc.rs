@@ -12,7 +12,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest command line accepted.
 const MAX_LINE: usize = 8192;
@@ -183,8 +183,74 @@ pub fn legacy_socket() -> PathBuf {
     std::env::temp_dir().join(format!("flatshot-{}", uid()))
 }
 
+// Limit descriptors, work per GUI turn, and the lifetime of an entire exchange.
+const MAX_CLIENTS: usize = 8;
+const ACCEPT_BUDGET: usize = 4;
+const CLIENT_LIFETIME: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+struct Client<S> {
+    stream: S,
+    expires: Instant,
+    line: Vec<u8>,
+    reply: Option<(Vec<u8>, usize)>,
+}
+
+impl<S: Read + Write> Client<S> {
+    fn new(stream: S, now: Instant) -> Self {
+        Self { stream, expires: now + CLIENT_LIFETIME, line: Vec::new(), reply: None }
+    }
+
+    /// At most one nonblocking read and one write per turn. Keep the client
+    /// only while an incomplete request or reply still has time to finish.
+    fn poll(&mut self, now: Instant, session: &Session, status: &dyn Fn() -> String, commands: &mut Vec<String>) -> bool {
+        if now >= self.expires {
+            return false;
+        }
+        if self.reply.is_none() {
+            let mut chunk = [0; 4096];
+            let count = match self.stream.read(&mut chunk) {
+                Ok(0) => return false,
+                Ok(count) => count,
+                Err(e) => return matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+            };
+            let newline = chunk[..count].iter().position(|b| *b == b'\n');
+            let end = newline.unwrap_or(count);
+            if self.line.len() + end >= MAX_LINE + session.0.len() + 1 {
+                return false;
+            }
+            self.line.extend_from_slice(&chunk[..end]);
+            if newline.is_none() {
+                return true;
+            }
+            let Some(command) = std::str::from_utf8(&self.line).ok().and_then(|s| session.command(s)).map(str::trim) else {
+                return false;
+            };
+            let reply = if command == "status" {
+                format!("ok {}\n", status()).into_bytes()
+            } else {
+                if !command.is_empty() && command != "ping" {
+                    commands.push(command.to_owned());
+                }
+                b"ok\n".to_vec()
+            };
+            self.reply = Some((reply, 0));
+        }
+        let (reply, written) = self.reply.as_mut().unwrap();
+        match self.stream.write(&reply[*written..]) {
+            Ok(0) => false,
+            Ok(n) => {
+                *written += n;
+                *written < reply.len()
+            }
+            Err(e) => matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        }
+    }
+}
+
 pub struct Server {
     pub listener: UnixListener,
+    clients: Vec<Client<UnixStream>>,
     _lock: File,
     session: Session,
 }
@@ -214,40 +280,25 @@ impl Server {
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Some(Server { listener, _lock: lock, session }))
+        Ok(Some(Server { listener, clients: Vec::new(), _lock: lock, session }))
     }
 
-    /// Take every waiting connection and read its command. `status` is
-    /// answered with `status()`; anything else with "ok", then returned.
-    pub fn accept(&self, status: &dyn Fn() -> String) -> Vec<String> {
-        let mut commands = Vec::new();
-        while let Ok((stream, _)) = self.listener.accept() {
-            if let Some(cmd) = self.serve(stream, status) {
-                commands.push(cmd);
+    pub fn next_poll(&self) -> Option<Duration> {
+        (!self.clients.is_empty()).then_some(POLL_INTERVAL)
+    }
+
+    pub fn accept(&mut self, status: &dyn Fn() -> String) -> Vec<String> {
+        let now = Instant::now();
+        self.clients.retain(|c| c.expires > now);
+        for _ in 0..ACCEPT_BUDGET {
+            let Ok((stream, _)) = self.listener.accept() else { break };
+            if self.clients.len() < MAX_CLIENTS && same_user(&stream) && stream.set_nonblocking(true).is_ok() {
+                self.clients.push(Client::new(stream, now));
             }
         }
+        let mut commands = Vec::new();
+        self.clients.retain_mut(|c| c.poll(Instant::now(), &self.session, status, &mut commands));
         commands
-    }
-
-    fn serve(&self, mut stream: UnixStream, status: &dyn Fn() -> String) -> Option<String> {
-        if !same_user(&stream) {
-            return None;
-        }
-        stream.set_nonblocking(false).ok()?;
-        // A client writes its line at once; don't let a slow one hold us up.
-        stream.set_read_timeout(Some(Duration::from_millis(250))).ok()?;
-        stream.set_write_timeout(Some(Duration::from_millis(250))).ok()?;
-        let mut line = Vec::new();
-        let mut reader = BufReader::new((&stream).take((MAX_LINE + self.session.0.len() + 1) as u64));
-        reader.read_until(b'\n', &mut line).ok()?;
-        let line = std::str::from_utf8(&line).ok()?.strip_suffix('\n')?;
-        let cmd = self.session.command(line)?.trim().to_string();
-        if cmd == "status" {
-            let _ = stream.write_all(format!("ok {}\n", status()).as_bytes());
-            return None;
-        }
-        let _ = stream.write_all(b"ok\n");
-        (!cmd.is_empty() && cmd != "ping").then_some(cmd)
     }
 }
 
@@ -274,12 +325,69 @@ mod tests {
         assert!(Session::from_parts(Some(b"7"), None, None).is_err());
     }
 
+    #[derive(Default)]
+    struct TestStream {
+        input: std::collections::VecDeque<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for TestStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(part) = self.input.pop_front() else { return Err(io::ErrorKind::WouldBlock.into()) };
+            buf[..part.len()].copy_from_slice(&part);
+            Ok(part.len())
+        }
+    }
+
+    impl Write for TestStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(2);
+            self.output.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fragmented_command_and_reply_advance_once_per_turn() {
+        let now = Instant::now();
+        let session = Session("session".to_owned());
+        let mut client = Client::new(TestStream::default(), now);
+        let mut commands = Vec::new();
+        client.stream.input.push_back(b"session ".to_vec());
+        assert!(client.poll(now, &session, &String::new, &mut commands));
+        assert!(commands.is_empty());
+        assert!(client.poll(now, &session, &String::new, &mut commands));
+        client.stream.input.push_back(b"settings\n".to_vec());
+        assert!(client.poll(now, &session, &String::new, &mut commands));
+        assert_eq!(client.stream.output, b"ok");
+        assert!(!client.poll(now, &session, &String::new, &mut commands));
+        assert_eq!(client.stream.output, b"ok\n");
+        assert_eq!(commands, ["settings"]);
+    }
+
+    #[test]
+    fn partial_request_expires_at_original_deadline() {
+        let now = Instant::now();
+        let session = Session("session".to_owned());
+        let mut client = Client::new(TestStream::default(), now);
+        let mut commands = Vec::new();
+        client.stream.input.push_back(b"session ".to_vec());
+        assert!(client.poll(now + CLIENT_LIFETIME / 2, &session, &String::new, &mut commands));
+        client.stream.input.push_back(b"settings\n".to_vec());
+        assert!(!client.poll(now + CLIENT_LIFETIME, &session, &String::new, &mut commands));
+        assert!(commands.is_empty());
+        assert!(client.stream.output.is_empty());
+    }
+
     #[test]
     fn round_trip() {
         let tmp = std::env::temp_dir().join(format!("flatshot-ipc-test-{}", crate::util::random_hex(4)));
         fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
         let session = || Session::from_parts(Some(b"7"), Some(b"wayland-0"), None).unwrap();
-        let server = Server::bind_in(&tmp, session()).unwrap().expect("first server");
+        let mut server = Server::bind_in(&tmp, session()).unwrap().expect("first server");
         assert!(Server::bind_in(&tmp, session()).unwrap().is_none(), "a second one must not serve");
         let other = Session::from_parts(Some(b"8"), Some(b"wayland-1"), None).unwrap();
         let _other_server = Server::bind_in(&tmp, other).unwrap().expect("a different session can bind");
