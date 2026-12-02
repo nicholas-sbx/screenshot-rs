@@ -72,6 +72,8 @@ pub struct App {
     output_file: Option<String>,
     /// one capture from the command line (not the tray app)
     one_shot: bool,
+    /// An explicit CLI request for recognized text on its own stdout.
+    print_text: bool,
     /// a one-off capture's exit code, once its session is over
     finished: Option<i32>,
     /// until when it stays to serve the clipboard
@@ -514,6 +516,7 @@ fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoo
         first_frame: false,
         output_file,
         one_shot: true,
+        print_text: false,
         finished: None,
         hold_until: None,
         paste_rx: None,
@@ -586,6 +589,7 @@ pub fn run_once(args: &Args) -> i32 {
         Ok(x) => x,
         Err(code) => return code,
     };
+    app.print_text = args.ocr || args.print_text;
     if args.no_copy {
         app.cfg.clipboard = "none".into();
     }

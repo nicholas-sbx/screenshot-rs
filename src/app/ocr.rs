@@ -1,6 +1,5 @@
 //! Copying text from the screen: an area's picture is read on a thread of
-//! its own (crate::ocr runs Tesseract), then its text is copied, printed
-//! and shown in a notification.
+//! its own (crate::ocr runs Tesseract), then its text is copied to the clipboard.
 
 use std::sync::{Arc, mpsc};
 
@@ -59,12 +58,14 @@ impl App {
             Ok(text) if !text.trim().is_empty() => {
                 self.clock.step("read", format!("{} characters", text.chars().count()));
                 let copied = self.copy_text(&text, slot);
-                for line in text.lines() {
-                    util::print_line(line);
+                if self.print_text {
+                    for line in text.lines() {
+                        util::print_line(line);
+                    }
                 }
                 if self.cfg.notify {
                     let summary = if copied { "Copied text" } else { "Text" };
-                    let body = util::elide(&util::displayable(&text), 300);
+                    let body = self.cfg.text_notification_body(&text);
                     self.notify(notify::Note { summary: summary.into(), body, event: "copied", ..Default::default() });
                 }
                 0

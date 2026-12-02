@@ -54,10 +54,12 @@ impl App {
             }
             Outcome::CodeText(text) => {
                 let copied = self.copy_text(&text, slot);
-                util::print_line(&text);
+                if self.print_text {
+                    util::print_line(&text);
+                }
                 if self.cfg.notify {
                     let summary = if copied { "Copied from code" } else { "Code" };
-                    let body = util::elide(&util::displayable(&text), 300);
+                    let body = self.cfg.text_notification_body(&text);
                     self.notify(notify::Note { summary: summary.into(), body, event: "copied", ..Default::default() });
                 }
                 0

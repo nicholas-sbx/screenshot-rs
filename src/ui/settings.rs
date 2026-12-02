@@ -636,6 +636,12 @@ impl Settings {
                 rows: vec![
                     Row::new("clipboard", "Copy to clipboard", "", seg(&[("image", "Image"), ("path", "File path"), ("none", "Nothing")], &c.clipboard)),
                     Row::new("notify", "Show a notification", "Includes Open, Show in folder, Annotate and Pin buttons.", Control::Toggle(c.notify)),
+                    Row::new(
+                        "text_notification_previews",
+                        "Preview copied text in notifications",
+                        "Includes OCR and code contents in desktop notification history.",
+                        Control::Toggle(c.text_notification_previews),
+                    ),
                     Row::new("open_after", "Open afterwards", "", seg(&[("none", "Nothing"), ("image", "Image"), ("folder", "Folder")], &c.open_after)),
                     Row::new("sound", "Play a sound", "", Control::Toggle(c.sound)),
                     Row::new("sound_file", "Sound file", "Empty uses the desktop's screenshot sound. OGG, WAV, FLAC and MP3 are supported.", Control::None)

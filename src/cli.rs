@@ -15,6 +15,7 @@ pub struct Args {
     pub pin: bool,
     pub record: bool,
     pub ocr: bool,
+    pub print_text: bool,
     pub output: Option<String>,
     pub image: Option<String>,
     pub backend: Option<String>,
@@ -43,7 +44,7 @@ pub enum Parsed {
 
 fn usage() -> String {
     format!(
-        "usage: flatshot-rs [-h] [-d SEC] [-f | -m | -w | -l | -r WxH+X+Y] [--pin] [--record] [--ocr] [-o FILE]\n\
+        "usage: flatshot-rs [-h] [-d SEC] [-f | -m | -w | -l | -r WxH+X+Y] [--pin] [--record] [--ocr] [--print-text] [-o FILE]\n\
          \x20               [-i FILE | --from-clipboard] [--backend {{{}}}]\n\
          \x20               [--no-copy] [--no-save] [--no-scan] [--tray] [--settings] [--recent] [--quit]\n\
          \x20               [--print-config] [--diagnose] [-v] [--version]",
@@ -62,7 +63,8 @@ options:
   -d SEC, --delay SEC   wait before capturing
   --pin                 pin the result to the screen instead of saving it
   --record              choose an area and record it to a video (stops the recording in progress)
-  --ocr                 choose an area and copy the text in it (needs tesseract)
+  --ocr                 copy the text in an area and print it to stdout (needs tesseract)
+  --print-text          print text copied from OCR or a code in this capture
   -o FILE, --output FILE
                         save to this file instead of the screenshot folder ('-' writes PNG to stdout)
   -i FILE, --image FILE
@@ -140,6 +142,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("", "--pin"),
     ("", "--record"),
     ("", "--ocr"),
+    ("", "--print-text"),
     ("", "--no-copy"),
     ("", "--no-save"),
     ("", "--no-scan"),
@@ -255,6 +258,7 @@ pub fn parse(argv: &[String]) -> Parsed {
                 "--pin" => a.pin = true,
                 "--record" => a.record = true,
                 "--ocr" => a.ocr = true,
+                "--print-text" => a.print_text = true,
                 "--no-copy" => a.no_copy = true,
                 "--no-save" => a.no_save = true,
                 "--no-scan" => a.no_scan = true,
@@ -345,8 +349,8 @@ impl Args {
         if self.record {
             return Some(format!("record {}", fmt_delay(self.delay)));
         }
-        if self.ocr {
-            return Some(format!("ocr {}", fmt_delay(self.delay)));
+        if self.ocr || self.print_text {
+            return None; // Text output belongs to the invoking process.
         }
         let mut mode = self.mode().to_string();
         if mode == "rect" {
@@ -412,7 +416,8 @@ mod tests {
         assert_eq!(run(&["--full", "--pin", "-d", "2"]).forwardable().as_deref(), Some("screens 2 pin"));
         assert_eq!(run(&["-r", "5x5+1+2"]).forwardable().as_deref(), Some("rect:5x5+1+2 0"));
         assert_eq!(run(&["--record"]).forwardable().as_deref(), Some("record 0"));
-        assert_eq!(run(&["--ocr", "-d", "2"]).forwardable().as_deref(), Some("ocr 2"));
+        assert!(run(&["--ocr", "-d", "2"]).forwardable().is_none());
+        assert!(run(&["--print-text"]).forwardable().is_none());
         assert_eq!(run(&["--tray"]).forwardable().as_deref(), Some("settings"));
         assert_eq!(run(&["--recent"]).forwardable().as_deref(), Some("recent"));
         assert_eq!(run(&["--from-clipboard"]).forwardable().as_deref(), Some("annotate-clipboard"));
