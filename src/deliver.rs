@@ -130,7 +130,7 @@ pub fn save(image: &Image, cfg: &Config, explicit: Option<&str>, shot: &Shot) ->
 pub fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     crate::output::file_name(path)?;
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::output::create_media_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Screenshot".into());
     let ext = path.extension().map(|s| s.to_string_lossy().into_owned());
@@ -144,7 +144,7 @@ pub fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
             };
             path.with_file_name(name)
         };
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&candidate) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&candidate) {
             Ok(mut f) => {
                 f.write_all(bytes).map_err(|e| format!("could not write {}: {e}", candidate.display()))?;
                 return Ok(candidate);
@@ -326,7 +326,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flatshot-deliver-{}", util::random_hex(4)));
         let p = dir.join("Shot.png");
         assert_eq!(write_unique(&p, b"a").unwrap(), p);
-        assert_eq!(write_unique(&p, b"b").unwrap(), dir.join("Shot_1.png"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
+        // A user may have chosen to share both the folder and an older shot.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let next = write_unique(&p, b"b").unwrap();
+        assert_eq!(next, dir.join("Shot_1.png"));
+        assert_eq!(std::fs::metadata(&next).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(std::fs::read(&p).unwrap(), b"a");
         // A link in the way is not followed.
         std::os::unix::fs::symlink("/etc/passwd", dir.join("Shot_2.png")).unwrap();

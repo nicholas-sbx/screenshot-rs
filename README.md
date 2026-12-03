@@ -144,6 +144,8 @@ If other accounts can swap entries in the destination directory, choose a fresh 
 
 ### Captures and the tray
 
+New automatic screenshots and recordings are saved with owner-only access (0600), even in a shared folder. Flatshot creates missing capture directories with owner-only access (0700). It does not change permissions on older captures or existing folders. To share a new capture with another local account, grant access to that file explicitly or send a copy.
+
 - **The active window on KDE** is KWin's picture of the window itself: nothing covering it shows up, parts off screen are kept, and its rounded corners and shadow come out transparent (JPEG fills them in white). Settings → Capture → Window capture turns the title bar and borders, and the shadow, on or off. Clicking a window in the overlay still takes it from the frozen screen, as you see it.
 - **Window capture** includes panels, docks, notifications, menus and tooltips (Settings → Capture → Include panels and popups), on KDE and X11. Flatshot RS's own windows (the editor, the settings, pins) are in the picture and can be picked like any other; only the capture overlay itself is left out.
 - **QR codes** are looked for while they're shown (<kbd>Q</kbd>); hidden at the start, the capture isn't looked through until you show them.
