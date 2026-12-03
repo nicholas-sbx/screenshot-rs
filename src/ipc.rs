@@ -6,9 +6,11 @@
 //! as the same user (SO_PEERCRED), so no other account can talk to the tray
 //! or pose as it. Each graphical session has its own socket and single-instance lock.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -69,39 +71,31 @@ impl Session {
         // The Wayland client library consumes WAYLAND_SOCKET on connection.
         // Keep the routing decision made before the tray opens its display.
         static SESSION: std::sync::OnceLock<io::Result<Session>> = std::sync::OnceLock::new();
-        SESSION.get_or_init(Self::from_environment).as_ref().cloned().map_err(|e| io::Error::new(e.kind(), e.to_string()))
+        SESSION.get_or_init(|| Self::from_env(|key| std::env::var_os(key))).as_ref().cloned().map_err(|e| io::Error::new(e.kind(), e.to_string()))
     }
 
-    fn from_environment() -> io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt;
-        if std::env::var_os("WAYLAND_SOCKET").is_some() {
-            return Err(io::Error::other("inherited Wayland connection has no stable display identity"));
-        }
-        let login = std::env::var_os("XDG_SESSION_ID");
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty()).map(PathBuf::from);
-        let wayland = match wayland {
-            Some(path) if path.is_relative() => {
-                let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .ok_or_else(|| io::Error::other("relative Wayland display without absolute runtime directory"))?;
-                Some(runtime.join(path))
+    fn from_env(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Self> {
+        use crate::platform::DisplayEndpoint;
+        let missing = || io::Error::other("missing graphical display identity");
+        let (backend, display) = match DisplayEndpoint::select(&get) {
+            DisplayEndpoint::X11(name) => ("x", name.ok_or_else(missing)?),
+            DisplayEndpoint::Wayland(name) => {
+                if get("WAYLAND_SOCKET").is_some() {
+                    return Err(io::Error::other("inherited Wayland connection has no stable display identity"));
+                }
+                let mut path = PathBuf::from(name.ok_or_else(missing)?);
+                if path.is_relative() {
+                    let runtime = get("XDG_RUNTIME_DIR")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .ok_or_else(|| io::Error::other("relative Wayland display without absolute runtime directory"))?;
+                    path = runtime.join(path);
+                }
+                ("w", path.into_os_string())
             }
-            path => path,
         };
-        let x11 = std::env::var_os("DISPLAY");
-        Self::from_parts(login.as_deref().map(OsStrExt::as_bytes), wayland.as_deref().map(|p| p.as_os_str().as_bytes()), x11.as_deref().map(OsStrExt::as_bytes))
-    }
-
-    fn from_parts(login: Option<&[u8]>, wayland: Option<&[u8]>, x11: Option<&[u8]>) -> io::Result<Self> {
-        let (backend, display) = if let Some(display) = wayland.filter(|d| !d.is_empty()) {
-            ("w", display)
-        } else if let Some(display) = x11.filter(|d| !d.is_empty()) {
-            ("x", display)
-        } else {
-            return Err(io::Error::other("missing graphical display identity"));
-        };
-        let login = login.unwrap_or_default();
+        let login = get("XDG_SESSION_ID").unwrap_or_default();
+        let (login, display) = (login.as_bytes(), display.as_bytes());
         if login.len() + display.len() > 1024 {
             return Err(io::Error::other("graphical session identity too long"));
         }
@@ -255,33 +249,52 @@ impl Server {
 mod tests {
     use super::*;
 
+    fn route(vars: &[(&str, &str)]) -> io::Result<Session> {
+        Session::from_env(|key| vars.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value)))
+    }
+
     #[test]
     fn routes_by_graphical_session() {
-        let first = Session::from_parts(Some(b"7"), Some(b"wayland-0"), None).unwrap();
-        let same = Session::from_parts(Some(b"7"), Some(b"wayland-0"), Some(b":0")).unwrap();
-        assert_eq!(first.basename(), same.basename());
-        let line = format!("{} status", same.0);
-        assert_eq!(first.command(&line), Some("status"));
+        let first = route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-0")]).unwrap();
+        let mixed = [("XDG_SESSION_ID", "7"), ("XDG_RUNTIME_DIR", "/run/user/1000"), ("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":1")];
+        let with = |extra| route(&[mixed.as_slice(), extra].concat()).unwrap();
+        let line = format!("{} status", first.0);
+        for same in [with(&[]), with(&[("FLATSHOT_PLATFORM", "wayland")])] {
+            assert_eq!(first.basename(), same.basename());
+            assert_eq!(same.command(&line), Some("status"));
+        }
+        let x11 = with(&[("FLATSHOT_PLATFORM", "x11")]);
+        assert_eq!(x11.0, route(&[("XDG_SESSION_ID", "7"), ("DISPLAY", ":1")]).unwrap().0);
+        assert_ne!(x11.0, route(&[("XDG_SESSION_ID", "7"), ("DISPLAY", ":2")]).unwrap().0);
         for other in [
-            Session::from_parts(Some(b"8"), Some(b"wayland-0"), None),
-            Session::from_parts(Some(b"7"), Some(b"wayland-1"), None),
-            Session::from_parts(Some(b"7"), None, Some(b"wayland-0")),
+            x11,
+            route(&[("XDG_SESSION_ID", "8"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-0")]).unwrap(),
+            route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1")]).unwrap(),
         ] {
-            let other = other.unwrap();
             assert_ne!(first.basename(), other.basename());
             assert!(other.command(&line).is_none());
         }
-        assert!(Session::from_parts(Some(b"7"), None, None).is_err());
+    }
+
+    #[test]
+    fn requires_stable_identity_only_for_the_selected_backend() {
+        assert!(route(&[]).is_err());
+        assert!(route(&[("FLATSHOT_PLATFORM", "wayland"), ("DISPLAY", ":0")]).is_err());
+        assert!(route(&[("FLATSHOT_PLATFORM", "x11"), ("WAYLAND_DISPLAY", "/wayland-0")]).is_err());
+        assert!(route(&[("WAYLAND_DISPLAY", "relative")]).is_err());
+        assert!(route(&[("WAYLAND_SOCKET", "9"), ("WAYLAND_DISPLAY", "/wayland-0"), ("DISPLAY", ":0")]).is_err());
+        let forced = route(&[("FLATSHOT_PLATFORM", "x11"), ("WAYLAND_SOCKET", "9"), ("WAYLAND_DISPLAY", "relative"), ("DISPLAY", ":0")]).unwrap();
+        assert_eq!(forced.0, route(&[("DISPLAY", ":0")]).unwrap().0);
     }
 
     #[test]
     fn round_trip() {
         let tmp = std::env::temp_dir().join(format!("flatshot-ipc-test-{}", crate::util::random_hex(4)));
         fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
-        let session = || Session::from_parts(Some(b"7"), Some(b"wayland-0"), None).unwrap();
+        let session = || route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/wayland-0")]).unwrap();
         let server = Server::bind_in(&tmp, session()).unwrap().expect("first server");
         assert!(Server::bind_in(&tmp, session()).unwrap().is_none(), "a second one must not serve");
-        let other = Session::from_parts(Some(b"8"), Some(b"wayland-1"), None).unwrap();
+        let other = route(&[("XDG_SESSION_ID", "8"), ("WAYLAND_DISPLAY", "/wayland-1")]).unwrap();
         let _other_server = Server::bind_in(&tmp, other).unwrap().expect("a different session can bind");
         let path = tmp.join(session().basename());
         let t = std::thread::spawn(move || {
