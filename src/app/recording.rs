@@ -534,7 +534,7 @@ impl Recording {
                 }
             }
             Err(Failure::Cancelled) => self.done(End::Discarded),
-            Err(Failure::Failed(e)) => self.fail(e),
+            Err(Failure::Failed(e) | Failure::Retryable(e)) => self.fail(e),
         }
     }
 

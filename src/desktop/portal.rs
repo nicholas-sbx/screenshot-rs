@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use zbus::{OwnedVariant, Variant};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::util;
 
@@ -26,6 +26,41 @@ pub enum Answer {
     Cancelled,
 }
 
+/// A capture may try another backend only on an explicitly retryable failure.
+#[derive(Debug)]
+pub enum Failure {
+    /// the user said no in the desktop's dialog
+    Cancelled,
+    /// The result is terminal, even when we cannot tell why the desktop refused.
+    Failed(String),
+    /// For a portal request: the service, object, interface or method was absent.
+    Retryable(String),
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Failure {
+        Failure::Failed(s)
+    }
+}
+
+impl From<Failure> for String {
+    fn from(e: Failure) -> String {
+        match e {
+            Failure::Cancelled => "the desktop request was cancelled".into(),
+            Failure::Failed(s) | Failure::Retryable(s) => s,
+        }
+    }
+}
+
+impl Answer {
+    pub fn into_results(self) -> Result<HashMap<String, OwnedVariant>, Failure> {
+        match self {
+            Self::Done(results) => Ok(results),
+            Self::Cancelled => Err(Failure::Cancelled),
+        }
+    }
+}
+
 /// Call `method` of the portal interface `iface` and wait (up to `wait`)
 /// for its answer. `body` makes the call's arguments from the options,
 /// which have the request's token in them.
@@ -35,7 +70,7 @@ pub fn request<B>(
     options: HashMap<&'static str, Variant<'static>>,
     body: impl FnOnce(HashMap<&'static str, Variant<'static>>) -> B,
     wait: Duration,
-) -> Result<Answer, String>
+) -> Result<Answer, Failure>
 where
     B: serde::Serialize + zbus::DynamicType,
 {
@@ -54,49 +89,107 @@ pub fn request_on<B>(
     body: impl FnOnce(HashMap<&'static str, Variant<'static>>) -> B,
     wait: Duration,
     cancelled: Option<&AtomicBool>,
-) -> Result<Answer, String>
+) -> Result<Answer, Failure>
 where
     B: serde::Serialize + zbus::DynamicType,
 {
-    let unwanted = || cancelled.is_some_and(|c| c.load(Ordering::Relaxed));
-    if unwanted() {
+    if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Ok(Answer::Cancelled);
     }
     let token = format!("flatshot{}", util::random_hex(6));
     // The request object is named after us and the token: listen on it
     // before asking, so the answer can't come first.
-    let sender = conn.unique_name().ok_or("no name on the session bus")?.trim_start_matches(':').replace('.', "_");
+    let sender = conn.unique_name().ok_or_else(|| "no name on the session bus".to_string())?.trim_start_matches(':').replace('.', "_");
     let path = format!("{PATH}/request/{sender}/{token}");
-    let mut signals = zbus::block_on(async {
-        let proxy = zbus::Proxy::new(conn.inner(), DESKTOP, path.as_str(), "org.freedesktop.portal.Request").await?;
-        proxy.receive_signal("Response").await
-    })
-    .map_err(|e| format!("portal: {e}"))?;
+    let subscribe = |path: String| {
+        zbus::block_on(async {
+            let proxy = zbus::Proxy::new(conn.inner(), DESKTOP, path, "org.freedesktop.portal.Request").await?;
+            proxy.receive_signal("Response").await
+        })
+    };
+    let mut signals = subscribe(path.clone()).map_err(|e| format!("portal: {e}"))?;
+    let close = |path: &str| {
+        let _ = conn.call_method(Some(DESKTOP), path, Some("org.freedesktop.portal.Request"), "Close", &());
+    };
     options.insert("handle_token", Variant::from(token));
-    conn.call_method(Some(DESKTOP), PATH, Some(iface), method, &body(options)).map_err(|e| format!("{iface}: {e}"))?;
+    let reply = conn.call_method(Some(DESKTOP), PATH, Some(iface), method, &body(options)).map_err(|e| call_failure(iface, e, || close(&path)))?;
+    let handle: OwnedObjectPath = reply.body().deserialize().map_err(|e| {
+        close(&path);
+        format!("portal request handle: {e}")
+    })?;
+    // Older portals may return a different handle. Listen and close there.
+    if handle.as_str() != path {
+        signals = subscribe(handle.to_string()).map_err(|e| {
+            close(handle.as_str());
+            format!("portal: {e}")
+        })?;
+    }
     // Wait for the answer, but not for ever, nor once it's not wanted.
+    let Some(msg) = wait_for_response(|cx| futures_lite::StreamExt::poll_next(&mut signals, cx), cancelled, wait, || close(handle.as_str()))? else {
+        return Ok(Answer::Cancelled);
+    };
+    let (response, results) = msg.body().deserialize().map_err(|e| format!("portal reply: {e}"))?;
+    response_answer(response, results)
+}
+
+/// Only a method call that positively identifies missing portal support permits
+/// another backend. Never infer this from error text (or from a timeout).
+fn call_failure(iface: &str, e: zbus::Error, close: impl FnOnce()) -> Failure {
+    use zbus::fdo::Error;
+    let why = format!("{iface}: {e}");
+    match &e {
+        zbus::Error::FDO(fdo) => match fdo.as_ref() {
+            Error::ServiceUnknown(_) | Error::NameHasNoOwner(_) | Error::UnknownObject(_) | Error::UnknownInterface(_) | Error::UnknownMethod(_) => {
+                return Failure::Retryable(why);
+            }
+            Error::NoReply(_) | Error::Timeout(_) | Error::TimedOut(_) => close(),
+            _ => {}
+        },
+        // The method reply itself may be lost after the request was accepted.
+        zbus::Error::InputOutput(io) if io.kind() == std::io::ErrorKind::TimedOut => close(),
+        _ => {}
+    }
+    Failure::Failed(why)
+}
+
+fn response_answer(code: u32, results: HashMap<String, OwnedVariant>) -> Result<Answer, Failure> {
+    match code {
+        0 => Ok(Answer::Done(results)),
+        1 => Ok(Answer::Cancelled),
+        // Code 2 includes a denied noninteractive screenshot. Unknown codes
+        // cannot establish that another backend is appropriate either.
+        _ => Err(Failure::Failed(format!("the desktop refused the request (response {code})"))),
+    }
+}
+
+fn wait_for_response<T>(
+    mut poll: impl FnMut(&mut Context<'_>) -> Poll<Option<T>>,
+    cancelled: Option<&AtomicBool>,
+    wait: Duration,
+    close: impl FnOnce(),
+) -> Result<Option<T>, Failure> {
     let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     let deadline = Instant::now() + wait;
-    let msg = loop {
-        if let Poll::Ready(msg) = futures_lite::StreamExt::poll_next(&mut signals, &mut cx) {
-            break msg.ok_or("the portal went away")?;
+    loop {
+        match poll(&mut cx) {
+            Poll::Ready(Some(msg)) => return Ok(Some(msg)),
+            Poll::Ready(None) => {
+                close();
+                return Err(Failure::Failed("the portal went away".into()));
+            }
+            Poll::Pending => {}
         }
-        if unwanted() {
-            let _ = conn.call_method(Some(DESKTOP), path.as_str(), Some("org.freedesktop.portal.Request"), "Close", &());
-            return Ok(Answer::Cancelled);
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            close();
+            return Ok(None);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("the desktop didn't answer".into());
+            close();
+            return Err(Failure::Failed("the desktop didn't answer".into()));
         }
         std::thread::park_timeout(if cancelled.is_some() { left.min(CANCEL_POLL) } else { left });
-    };
-    let (response, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize().map_err(|e| format!("portal reply: {e}"))?;
-    match response {
-        0 => Ok(Answer::Done(results)),
-        1 => Ok(Answer::Cancelled),
-        _ => Err("the desktop refused".into()),
     }
 }
 
@@ -197,6 +290,33 @@ fn open(title: &str, folder: &Path, list: &[(String, Vec<String>)], directory: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_portal_can_retry() {
+        use zbus::fdo::Error;
+        let failure = |e: Error| call_failure("Screenshot", zbus::Error::FDO(Box::new(e)), || panic!("not pending"));
+        assert!(matches!(failure(Error::UnknownMethod("".into())), Failure::Retryable(_)));
+        assert!(matches!(failure(Error::ServiceUnknown("".into())), Failure::Retryable(_)));
+        assert!(matches!(failure(Error::AccessDenied("UnknownMethod".into())), Failure::Failed(_)));
+        let mut closed = false;
+        let no_reply = call_failure("Screenshot", Error::NoReply(String::new()).into(), || closed = true);
+        assert!(matches!(no_reply, Failure::Failed(_)));
+        assert!(closed);
+        assert!(matches!(response_answer(0, HashMap::new()), Ok(Answer::Done(_))));
+        assert!(matches!(response_answer(1, HashMap::new()), Ok(Answer::Cancelled)));
+        for code in [2, 3, u32::MAX] {
+            assert!(matches!(response_answer(code, HashMap::new()), Err(Failure::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn a_pending_request_is_closed_on_timeout() {
+        let mut closed = false;
+        let result = wait_for_response(|_| Poll::<Option<()>>::Pending, None, Duration::ZERO, || closed = true);
+        assert!(matches!(result, Err(Failure::Failed(_))));
+        assert!(closed);
+        assert_eq!(wait_for_response(|_| Poll::Ready(Some(7)), None, Duration::ZERO, || panic!("already answered")).unwrap(), Some(7));
+    }
 
     #[test]
     fn dialog_options() {

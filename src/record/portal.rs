@@ -14,7 +14,8 @@ use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 use super::Target;
 use crate::config;
-use crate::desktop::portal::{self, Answer};
+use crate::desktop::portal;
+pub use crate::desktop::portal::Failure;
 use crate::geom::IRect;
 use crate::util;
 
@@ -30,20 +31,6 @@ const WORKSPACE: &str = "workspace";
 const START_WAIT: Duration = Duration::from_secs(600);
 const CALL_WAIT: Duration = Duration::from_secs(10);
 
-/// Why there is no stream.
-#[derive(Debug)]
-pub enum Failure {
-    /// the user said no in the desktop's dialog
-    Cancelled,
-    Failed(String),
-}
-
-impl From<String> for Failure {
-    fn from(s: String) -> Failure {
-        Failure::Failed(s)
-    }
-}
-
 /// A screen cast: what it shows, and how to read it.
 pub struct ScreenCast {
     conn: crate::dbus::Bus,
@@ -56,13 +43,6 @@ pub struct ScreenCast {
     pub reported: String,
     /// the stream's pixels, as measured
     pub frame_size: Option<(u32, u32)>,
-}
-
-fn answer(a: Answer) -> Result<HashMap<String, OwnedVariant>, Failure> {
-    match a {
-        Answer::Done(r) => Ok(r),
-        Answer::Cancelled => Err(Failure::Cancelled),
-    }
 }
 
 fn token() -> String {
@@ -88,7 +68,7 @@ impl ScreenCast {
 
         let mut options: HashMap<&'static str, Variant<'static>> = HashMap::new();
         options.insert("session_handle_token", Variant::from(token()));
-        let results = answer(portal::request_on(&conn, SCREENCAST, "CreateSession", options, |o| (o,), CALL_WAIT, Some(cancelled))?)?;
+        let results = portal::request_on(&conn, SCREENCAST, "CreateSession", options, |o| (o,), CALL_WAIT, Some(cancelled))?.into_results()?;
         let session = results
             .get("session_handle")
             .and_then(|v| {
@@ -117,10 +97,11 @@ impl ScreenCast {
             }
         }
         let path = session.clone();
-        answer(portal::request_on(&cast.conn, SCREENCAST, "SelectSources", options, move |o| (path, o), CALL_WAIT, Some(cancelled))?)?;
+        portal::request_on(&cast.conn, SCREENCAST, "SelectSources", options, move |o| (path, o), CALL_WAIT, Some(cancelled))?.into_results()?;
         // This waits for the user when the desktop asks which screen to share.
         let path = session.clone();
-        let results = answer(portal::request_on(&cast.conn, SCREENCAST, "Start", HashMap::new(), move |o| (path, "", o), START_WAIT, Some(cancelled))?)?;
+        let results =
+            portal::request_on(&cast.conn, SCREENCAST, "Start", HashMap::new(), move |o| (path, "", o), START_WAIT, Some(cancelled))?.into_results()?;
         type Stream = (u32, HashMap<String, OwnedVariant>);
         let streams: Vec<Stream> = results.get("streams").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<Stream>::try_from(v).ok()).unwrap_or_default();
         let (node, props) = streams.into_iter().next().ok_or_else(|| Failure::Failed("the screen-cast portal shared no screen".into()))?;

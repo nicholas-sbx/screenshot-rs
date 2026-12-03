@@ -8,6 +8,7 @@ use super::recording::Recorder;
 use super::{App, layer_namespace, names_window};
 use crate::capture::{self, Grabbed, Plan};
 use crate::desktop::notify;
+use crate::desktop::portal::Failure;
 use crate::geom::{IPoint, IRect};
 use crate::image::Image;
 use crate::platform::{Monitor, Owner};
@@ -107,7 +108,7 @@ pub(super) enum Source {
     /// the Wayland connection (wlr-screencopy)
     Screencopy,
     /// a worker thread (KWin, the portal, a program)
-    Worker(mpsc::Receiver<Result<Vec<Grabbed>, String>>),
+    Worker(mpsc::Receiver<Result<Vec<Grabbed>, Failure>>),
     /// KWin's picture of the active window on its own
     Window(mpsc::Receiver<Result<Image, String>>),
 }
@@ -248,6 +249,10 @@ impl App {
                     p.source = Source::Worker(rx);
                     return true;
                 }
+                Err(e) if backend == "portal" => {
+                    self.fail(&format!("could not start the portal capture: {e}"));
+                    return false;
+                }
                 Err(e) => p.errors.push(format!("{backend}: {e}")),
             }
         }
@@ -270,14 +275,15 @@ impl App {
                     }
                 }
                 match err {
-                    Some(e) => Err(e),
+                    Some(e) => Err(Failure::Retryable(e)),
                     None => Ok(out),
                 }
             }
             Source::Worker(rx) => match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err("the capture stopped".into()),
+                Err(mpsc::TryRecvError::Disconnected) if p.backend == "portal" => Err(Failure::Failed("the portal capture stopped".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Retryable("the capture stopped".into())),
             },
             Source::Window(rx) => {
                 let r = match rx.try_recv() {
@@ -302,7 +308,9 @@ impl App {
         let Some(mut p) = self.pending.take() else { return };
         match result {
             Ok(grabbed) => self.captured(p, grabbed),
-            Err(e) => {
+            Err(Failure::Cancelled) => self.finish(crate::ui::session::Outcome::Cancelled),
+            Err(Failure::Failed(e)) => self.fail(&format!("{}: {e}", p.backend)),
+            Err(Failure::Retryable(e)) => {
                 p.errors.push(format!("{}: {e}", p.backend));
                 if self.next_backend(&mut p) {
                     self.pending = Some(p);
