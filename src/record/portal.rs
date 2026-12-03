@@ -48,8 +48,10 @@ impl From<String> for Failure {
 pub struct ScreenCast {
     conn: crate::dbus::Bus,
     session: Mutex<Option<OwnedObjectPath>>,
-    /// the stream's PipeWire node
-    pub node: u32,
+    /// GStreamer property for this stream (prefer the non-reused PipeWire serial).
+    pub(super) pipewire_target: String,
+    /// Pending until the event loop accepts this result for a still-current selection.
+    restore: Option<(String, String)>,
     /// what it shows (global logical pixels), if known
     pub stream_rect: Option<IRect>,
     /// the portal's own position and size, for the log
@@ -69,8 +71,30 @@ fn token() -> String {
     format!("flatshot{}", util::random_hex(6))
 }
 
-fn screens(target: &Target) -> Vec<IRect> {
-    target.monitors.iter().map(|m| m.1).collect()
+/// Resolve the stream independently of the requested region. A rectangle
+/// belonging to another output isn't permission to use it, even if both
+/// rectangles contain the requested pixels. A whole-desktop stream cannot
+/// distinguish layered outputs where their cropped pixels overlap.
+fn verified_screen(target: &Target, position: Option<(i32, i32)>, size: Option<(i32, i32)>, frame: Option<(u32, u32)>) -> Option<(IRect, &str)> {
+    let screens: Vec<_> = target.monitors.iter().map(|m| m.1).collect();
+    let shown = super::stream_geometry(position, size, frame, &screens)?;
+    let mut named = target.monitors.iter().filter(|(name, _)| name == &target.monitor_name);
+    if named.next()?.1 != target.monitor || named.next().is_some() || target.rect.is_empty() || !shown.contains_rect(&target.rect) {
+        return None;
+    }
+    if shown == target.monitor && !target.spans() {
+        return Some((shown, &target.monitor_name));
+    }
+    if screens.len() < 2 || shown != super::workspace(&target.monitors) {
+        return None;
+    }
+    for (i, r) in screens.iter().enumerate() {
+        let part = r.intersected(&target.rect);
+        if screens[i + 1..].iter().any(|other| other.intersects(&part)) {
+            return None;
+        }
+    }
+    Some((shown, WORKSPACE))
 }
 
 impl ScreenCast {
@@ -97,7 +121,15 @@ impl ScreenCast {
             })
             .and_then(|s| OwnedObjectPath::try_from(s).ok())
             .ok_or_else(|| Failure::Failed("the screen-cast portal made no session".into()))?;
-        let mut cast = ScreenCast { conn, session: Mutex::new(Some(session.clone())), node: 0, stream_rect: None, reported: String::new(), frame_size: None };
+        let mut cast = ScreenCast {
+            conn,
+            session: Mutex::new(Some(session.clone())),
+            pipewire_target: String::new(),
+            restore: None,
+            stream_rect: None,
+            reported: String::new(),
+            frame_size: None,
+        };
 
         // Which monitor: the restore token remembers what was shared last
         // time for this kind of area (its monitor, or all of them).
@@ -123,60 +155,41 @@ impl ScreenCast {
         let results = answer(portal::request_on(&cast.conn, SCREENCAST, "Start", HashMap::new(), move |o| (path, "", o), START_WAIT, Some(cancelled))?)?;
         type Stream = (u32, HashMap<String, OwnedVariant>);
         let streams: Vec<Stream> = results.get("streams").and_then(|v| v.try_clone().ok()).and_then(|v| Vec::<Stream>::try_from(v).ok()).unwrap_or_default();
-        let (node, props) = streams.into_iter().next().ok_or_else(|| Failure::Failed("the screen-cast portal shared no screen".into()))?;
-        cast.node = node;
-        let pair = |name: &str| -> Option<(i32, i32)> { props.get(name).and_then(|v| v.try_clone().ok()).and_then(|v| <(i32, i32)>::try_from(v).ok()) };
-        if let (Some(pos), Some(size)) = (pair("position"), pair("size")) {
-            cast.reported = format!("position {},{} size {}x{}", pos.0, pos.1, size.0, size.1);
-            cast.stream_rect = Some(super::stream_shows(pos, size, target.scale, &screens(target)));
-        }
-        // Whatever the desktop says (or doesn't), the stream's real size counts.
-        cast.frame_size = cast.measure();
-        if let Some(size) = cast.frame_size {
-            cast.stream_rect = super::stream_measured(size, cast.stream_rect, target.rect, target.scale, &screens(target)).or(cast.stream_rect);
-        }
-        let whole = super::workspace(&target.monitors);
-        let shared = cast.shared_monitor(target);
-        let all = target.monitors.len() > 1 && cast.stream_rect == Some(whole);
-        if let Some(t) = results.get("restore_token").and_then(|v| v.try_clone().ok()).and_then(|v| String::try_from(v).ok())
-            && (shared.is_some() || all)
-        {
-            let mut tokens = config::load_state().get("screencast_tokens").and_then(|t| t.as_object().cloned()).unwrap_or_default();
-            let at = if all { WORKSPACE.to_string() } else { shared.clone().unwrap_or_default() };
-            tokens.insert(at, serde_json::Value::from(t));
-            config::update_state(vec![("screencast_tokens", serde_json::Value::Object(tokens))]);
-        }
-        // A stream of the whole workspace is fine too, as long as the area is in it.
-        let shows_area = match cast.stream_rect {
-            Some(r) => r.contains_rect(&target.rect),
-            None => shared.as_ref().is_none_or(|s| *s == target.monitor_name),
+        let [(node, props)] = streams.as_slice() else {
+            return Err(Failure::Failed("Expected exactly one shared screen.".into()));
         };
-        if !shows_area {
-            let what = shared.unwrap_or_else(|| "a different part of the desktop".into());
-            let name = &target.monitor_name;
-            if target.spans() {
-                let on: Vec<&str> = target.monitors.iter().filter(|m| m.1.intersects(&target.rect)).map(|m| m.0.as_str()).collect();
-                return Err(Failure::Failed(format!(
-                    "The shared screen is {what}, but the area crosses {}. Record again and share the full workspace.",
-                    on.join(", ")
-                )));
-            }
-            return Err(Failure::Failed(format!("The shared screen is {what}, but the area is on {name}. Record again and share {name}.")));
+        if props.get("source_type").is_some_and(|v| u32::try_from(v).ok() != Some(MONITOR)) {
+            return Err(Failure::Failed("The portal did not share a monitor.".into()));
+        }
+        cast.pipewire_target = match props.get("pipewire-serial") {
+            Some(v) => format!("target-object={}", u64::try_from(v).map_err(|_| Failure::Failed("Invalid shared stream serial.".into()))?),
+            None => format!("path={node}"),
+        };
+        let pair = |name: &str| -> Result<Option<(i32, i32)>, Failure> {
+            props.get(name).map(|v| <(i32, i32)>::try_from(v.try_clone().map_err(|e| e.to_string())?).map_err(|e| Failure::Failed(e.to_string()))).transpose()
+        };
+        let position = pair("position")?;
+        let size = pair("size")?;
+        cast.reported = format!("position {position:?}, size {size:?}");
+        cast.frame_size = cast.measure();
+        let (shown, key) = verified_screen(target, position, size, cast.frame_size).ok_or_else(|| {
+            Failure::Failed(format!(
+                "Could not match the shared screen to the selected area on {}. Select the area and share its screen again.",
+                target.monitor_name
+            ))
+        })?;
+        cast.stream_rect = Some(shown);
+        if let Some(t) = results.get("restore_token").and_then(|v| v.try_clone().ok()).and_then(|v| String::try_from(v).ok()) {
+            cast.restore = Some((key.to_owned(), t));
         }
         Ok(cast)
     }
 
-    /// The monitor the stream shows (None: all of them, or not known).
-    fn shared_monitor(&self, target: &Target) -> Option<String> {
-        match self.stream_rect {
-            Some(r) => {
-                if target.monitors.len() > 1 && r == super::workspace(&target.monitors) {
-                    return None;
-                }
-                target.monitors.iter().find(|m| (m.1.x, m.1.y) == (r.x, r.y)).map(|m| m.0.clone())
-            }
-            None if target.monitors.len() == 1 => Some(target.monitors[0].0.clone()),
-            None => Some(target.monitor_name.clone()),
+    pub(crate) fn remember_restore_token(&mut self) {
+        if let Some((key, token)) = self.restore.take() {
+            let mut tokens = config::load_state().get("screencast_tokens").and_then(|t| t.as_object().cloned()).unwrap_or_default();
+            tokens.insert(key, serde_json::Value::from(token));
+            config::update_state(vec![("screencast_tokens", serde_json::Value::Object(tokens))]);
         }
     }
 
@@ -206,7 +219,7 @@ impl ScreenCast {
         }
         let fd = self.pipewire_fd().ok()?;
         let argv: Vec<String> =
-            ["gst-launch-1.0", "-v", "pipewiresrc", "fd=3", &format!("path={}", self.node), "num-buffers=1", "!", "videoconvert", "!", "fakesink"]
+            ["gst-launch-1.0", "-v", "pipewiresrc", "fd=3", self.pipewire_target.as_str(), "num-buffers=1", "!", "videoconvert", "!", "fakesink"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
@@ -254,6 +267,32 @@ fn caps_size(text: &str) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_selected_output_can_supply_its_pixels() {
+        let a = IRect::new(0, 0, 100, 100);
+        let b = IRect::new(70, 20, 110, 80);
+        let mut t = Target {
+            rect: IRect::new(80, 30, 10, 10),
+            monitor: a,
+            monitor_name: "A".into(),
+            scale: 1.0,
+            monitors: vec![("A".into(), a), ("B".into(), b)],
+            refresh: None,
+        };
+        let verify = |t: &Target, r: IRect| verified_screen(t, Some((r.x, r.y)), Some((r.w, r.h)), None).map(|(r, key)| (r, key.to_owned()));
+        assert_eq!(verify(&t, a), Some((a, "A".into())));
+        assert_eq!(verify(&t, b), None);
+        let whole = super::super::workspace(&t.monitors);
+        assert_eq!(verify(&t, whole), None); // this desktop crop includes overlapping pixels
+        t.rect = IRect::new(20, 0, 100, 10);
+        assert_eq!(verify(&t, whole), Some((whole, WORKSPACE.into())));
+        t.monitors.pop();
+        t.rect = a;
+        assert_eq!(verified_screen(&t, None, None, None), Some((a, "A")));
+        t.monitors[0].0 = "replacement".into();
+        assert_eq!(verified_screen(&t, None, None, None), None);
+    }
 
     #[test]
     fn stream_size_from_gst_output() {

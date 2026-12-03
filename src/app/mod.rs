@@ -30,7 +30,7 @@ use crate::config::{self, Config};
 use crate::geom::{Damage, IRect, Point, Rect};
 use crate::image::Canvas;
 use crate::keys::KeyPress;
-use crate::platform::{Display, Monitor, Output, Owner, Painted, TRAY_MENU};
+use crate::platform::{Display, Monitor, Owner, Painted, TRAY_MENU};
 use crate::render::theme;
 use crate::timing::{self, Clock};
 use crate::ui::session::{Button, CursorShape, Effect, Session, Waker};
@@ -57,7 +57,7 @@ pub struct App {
     pub loop_handle: LoopHandle<'static, App>,
     pub cfg: Config,
     pub session: Option<Session>,
-    /// the session's monitors, as its overlays are numbered
+    /// Native outputs backing the current overlay. Handed to recording, not rediscovered.
     monitors: Vec<Monitor>,
     pending: Option<capture::Pending>,
     /// an instant capture's pictures, waiting for the desktop's description
@@ -228,18 +228,14 @@ impl App {
         }
     }
 
-    /// The monitors the capture in progress covers.
-    pub fn monitors_in_use(&self) -> Vec<Output> {
-        self.monitors.iter().map(|m| m.output.clone()).collect()
-    }
-
-    /// A monitor went away: a capture on it can't go on.
-    pub fn monitor_gone(&mut self, output: &Output) {
-        if self.monitors.iter().any(|m| &m.output == output)
-            && let Some(s) = &mut self.session
-        {
-            s.fail("a monitor was disconnected");
+    /// A display was added, removed or reconfigured. A pending capture, overlay
+    /// or recorder setup describes the *previous* desktop, even if the new
+    /// display happens to occupy exactly the same logical rectangle.
+    pub fn display_layout_changed(&mut self) {
+        if self.pending.is_some() || self.taken.is_some() || self.session.as_ref().is_some_and(|s| !s.request.image) {
+            self.fail("The display layout changed. Select the area again.");
         }
+        self.invalidate_recording_selection();
     }
 
     fn fail(&mut self, message: &str) {

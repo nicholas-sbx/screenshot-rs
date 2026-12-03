@@ -35,6 +35,7 @@ impl App {
         // overlay has the keyboard: it's claimed now, and what goes in it
         // follows once it's ready.
         let slot = self.claim_clipboard(&outcome);
+        let selected_layout = std::mem::take(&mut self.monitors);
         self.close_session();
         self.dpy.flush();
         let code = match outcome {
@@ -72,7 +73,7 @@ impl App {
             Outcome::Record(job) => {
                 // (no notice of how the screen was taken: it would be in the video)
                 self.fallback_note = None;
-                if self.start_recording(*job) { 0 } else { 2 }
+                if self.start_recording(*job, selected_layout) { 0 } else { 2 }
             }
             Outcome::Cancelled => 1,
             Outcome::Failed(e) => {

@@ -257,7 +257,7 @@ impl X11 {
         // (versions asked before use, as these extensions require)
         let _ = conn.xfixes_query_version(5, 0).map(|c| c.reply());
         let _ = conn.randr_query_version(1, 5).map(|c| c.reply());
-        let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE);
+        let _ = conn.randr_select_input(root, randr::NotifyMask::SCREEN_CHANGE | randr::NotifyMask::CRTC_CHANGE | randr::NotifyMask::OUTPUT_CHANGE);
         if conn.xkb_use_extension(1, 0).ok().and_then(|c| c.reply().ok()).is_some_and(|r| r.supported) {
             // Held keys repeat as presses alone (the server otherwise sends
             // a release before each).
@@ -1320,14 +1320,7 @@ impl App {
             Event::SelectionNotify(e) => self.x11().selection_notify(e),
             Event::PropertyNotify(e) => self.x11().property_notify(e),
             Event::ShmCompletion(e) => self.x11().shm_done(e.shmseg),
-            Event::RandrScreenChangeNotify(_) => {
-                // A monitor gone takes its part of a capture with it.
-                let now: Vec<Output> = self.x11().monitors().into_iter().map(|m| m.output).collect();
-                let gone: Vec<Output> = self.monitors_in_use().into_iter().filter(|o| !now.contains(o)).collect();
-                for o in gone {
-                    self.monitor_gone(&o);
-                }
-            }
+            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => self.display_layout_changed(),
             Event::Error(e) => crate::timing::log(format!("X11 error: {:?} in request {}", e.error_kind, e.major_opcode)),
             _ => {}
         }

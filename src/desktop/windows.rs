@@ -66,7 +66,7 @@ const SCRIPT: &str = r#"
         } catch (e) {}
     }
     var cursor = null;
-    try { cursor = [Math.round(workspace.cursorPos.x), Math.round(workspace.cursorPos.y)]; } catch (e) {}
+    try { cursor = [Math.floor(workspace.cursorPos.x), Math.floor(workspace.cursorPos.y)]; } catch (e) {}
     callDBus("%SERVICE%", "%PATH%", "org.flatshot.Windows", "report",
              JSON.stringify({windows: out, active: active, cursor: cursor}));
 })();
@@ -223,14 +223,11 @@ fn sway(sock: &std::path::Path) -> Option<Desktop> {
 }
 
 /// Sway's tree as a Desktop: the focused window, the visible ones (for the
-/// overlay's hover), floating ones above the tiled, and the focused
-/// output's middle for the pointer (sway can't be asked where it is).
+/// overlay's hover), floating ones above the tiled. The tree omits the pointer.
 pub fn parse_sway(tree: &Value) -> Desktop {
     let mut active = None;
-    let mut cursor = None;
-    fn walk(node: &Value, visible: bool, output: Option<&Value>, out: &mut Vec<(bool, Window)>, active: &mut Option<Window>, cursor: &mut Option<Point>) {
+    fn walk(node: &Value, visible: bool, out: &mut Vec<(bool, Window)>, active: &mut Option<Window>) {
         let kind = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        let output = if kind == "output" { Some(node) } else { output };
         // (windows say whether they're visible: on a shown workspace, not hidden in a stack)
         let visible = node.get("visible").and_then(|v| v.as_bool()).unwrap_or(visible);
         let r = node.get("rect");
@@ -245,10 +242,6 @@ pub fn parse_sway(tree: &Value) -> Desktop {
             let w = Window { rect, title: title.chars().take(MAX_TITLE).collect(), app: app.chars().take(MAX_TITLE).collect(), own: false };
             if node.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
                 *active = Some(w.clone());
-                if let Some(o) = output.and_then(|o| o.get("rect")) {
-                    let g = |k: &str| o.get(k).and_then(|v| v.as_i64()).filter(|v| v.abs() < 1 << 20).unwrap_or(0) as f32;
-                    *cursor = Some(Point::new(g("x") + g("width") / 2.0, g("y") + g("height") / 2.0));
-                }
             }
             if visible && out.len() < MAX_WINDOWS {
                 out.push((kind == "floating_con", w));
@@ -257,16 +250,16 @@ pub fn parse_sway(tree: &Value) -> Desktop {
         for key in ["nodes", "floating_nodes"] {
             if let Some(children) = node.get(key).and_then(|c| c.as_array()) {
                 for c in children {
-                    walk(c, visible, output, out, active, cursor);
+                    walk(c, visible, out, active);
                 }
             }
         }
     }
     let mut found = Vec::new();
-    walk(tree, false, None, &mut found, &mut active, &mut cursor);
+    walk(tree, false, &mut found, &mut active);
     // Topmost first: floating windows, then the tiled.
     found.sort_by_key(|(floating, _)| !*floating);
-    Desktop { windows: found.into_iter().map(|(_, w)| w).collect(), active, cursor }
+    Desktop { windows: found.into_iter().map(|(_, w)| w).collect(), active, cursor: None }
 }
 
 /// One i3-ipc request and its reply (at most 32 MiB).
@@ -423,7 +416,7 @@ mod tests {
         assert_eq!(d.windows.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), ["GIMP", "~", "Web"]);
         assert_eq!(d.windows[0].app, "Gimp");
         assert_eq!(d.active.as_ref().map(|w| w.app.as_str()), Some("foot"));
-        assert_eq!(d.cursor, Some(Point::new(960.0, 540.0)), "the focused output's middle");
+        assert_eq!(d.cursor, None, "window focus does not identify the pointer");
         assert_eq!(parse_sway(&Value::Null), Desktop::default());
     }
 

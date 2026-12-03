@@ -152,7 +152,7 @@ pub struct Recording {
     start_at: Option<Instant>,
     /// the countdown before it: when it began, and how long it is
     counting: Option<(Instant, Duration)>,
-    cast: Option<Arc<ScreenCast>>,
+    cast: Option<ScreenCast>,
     /// the screen cast has been asked for
     cast_asked: bool,
     /// it's no longer wanted (the desktop's dialog, if it's still asking, goes)
@@ -374,7 +374,7 @@ impl Recording {
             return;
         }
         let path = self.dir.join(format!("part-{:03}.{}", self.segments.len() + 1, record::segment_extension(&self.opts.format)));
-        let launch = match record::launch(self.how, &self.target, &self.opts, &path, self.cast.as_deref(), !self.cpu_only) {
+        let launch = match record::launch(self.how, &self.target, &self.opts, &path, self.cast.as_ref(), !self.cpu_only) {
             Ok(l) => l,
             Err(e) => return self.fail(e),
         };
@@ -398,6 +398,11 @@ impl Recording {
         let first = self.state == State::Starting;
         self.state = State::Recording;
         if first {
+            // The worker cannot save a token: the selection may have been
+            // cancelled or invalidated while its answer or the countdown waited.
+            if let Some(cast) = &mut self.cast {
+                cast.remember_restore_token();
+            }
             self.events.push(Event::Started);
         }
     }
@@ -527,7 +532,7 @@ impl Recording {
         }
         match answer {
             Ok(cast) => {
-                self.cast = Some(Arc::new(cast));
+                self.cast = Some(cast);
                 // (else once the countdown's over)
                 if self.start_at.is_none() {
                     self.begin_segment();
@@ -676,6 +681,7 @@ impl Drop for Recording {
 /// A recording, and its controls on screen.
 pub struct RecordingRun {
     pub rec: Recording,
+    selected_layout: Vec<Monitor>,
     /// the bar and marks have been put up (for the countdown, or since it started)
     controls: bool,
     /// the countdown's dial over the area: the scale it was drawn at, and what it showed
@@ -734,11 +740,15 @@ impl Painted for MarkPaint {
 
 impl App {
     /// The overlay chose an area to record: start.
-    pub(super) fn start_recording(&mut self, job: RecordJob) -> bool {
+    pub(super) fn start_recording(&mut self, job: RecordJob, selected_layout: Vec<Monitor>) -> bool {
         if self.recording.is_some() {
             return false;
         }
         let monitors = self.dpy.monitors();
+        if !crate::platform::same_layout(&selected_layout, &monitors) {
+            self.report_failure("Recording failed", "The display layout changed. Select the recording area again.");
+            return false;
+        }
         // (an area across monitors: the fastest of them)
         let refresh = monitors
             .iter()
@@ -753,8 +763,17 @@ impl App {
             }
         };
         let counting = rec.countdown().is_some();
-        self.recording =
-            Some(RecordingRun { rec, controls: false, dial: None, bar: None, bar_place: None, bar_drag: None, marks: Vec::new(), shown: String::new() });
+        self.recording = Some(RecordingRun {
+            rec,
+            selected_layout,
+            controls: false,
+            dial: None,
+            bar: None,
+            bar_place: None,
+            bar_drag: None,
+            marks: Vec::new(),
+            shown: String::new(),
+        });
         if counting {
             // Counting down: the bar (one button, that cancels it) and the
             // marks show where it'll be, the dial in the middle; none of
@@ -769,6 +788,16 @@ impl App {
 
     pub(super) fn is_recording(&self) -> bool {
         self.recording.is_some()
+    }
+
+    /// Even after the overlay closes, the countdown and the portal picker
+    /// are still selecting against the original layout.
+    pub(super) fn invalidate_recording_selection(&mut self) {
+        if let Some(r) = &mut self.recording
+            && r.rec.state == State::Starting
+        {
+            r.rec.fail("The display layout changed. Select the recording area again.".into());
+        }
     }
 
     /// Stop and save the recording in progress.
@@ -801,6 +830,9 @@ impl App {
     pub(super) fn poll_recording(&mut self) {
         let Some(r) = &mut self.recording else { return };
         let rec = &mut r.rec;
+        if rec.state == State::Starting && rec.how == Method::Portal && !crate::platform::same_layout(&r.selected_layout, &self.dpy.monitors()) {
+            rec.fail("The display layout changed. Select the recording area again.".into());
+        }
         // The screen cast is asked for at once: the desktop may ask which
         // screen to share, which can be answered while it counts down.
         if rec.how == Method::Portal && !rec.cast_asked && rec.state == State::Starting {

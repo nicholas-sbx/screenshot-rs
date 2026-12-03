@@ -300,6 +300,9 @@ impl App {
             _ => return,
         };
         let Some(mut p) = self.pending.take() else { return };
+        if !crate::platform::same_layout(&p.monitors, &self.dpy.monitors()) {
+            return self.fail("The display layout changed. Select the area again.");
+        }
         match result {
             Ok(grabbed) => self.captured(p, grabbed),
             Err(e) => {
@@ -418,17 +421,22 @@ impl App {
             return self.ended(code);
         }
         let virt = t.screens.iter().fold(IRect::default(), |acc, (m, _)| acc.united(&m.rect));
+        if t.mode == Mode::Monitor {
+            let at = desktop.cursor.map(|c| IPoint::new(c.x.floor() as i32, c.y.floor() as i32));
+            let Some(index) = pointer_monitor(at, t.screens.iter().map(|(m, _)| m.rect)) else {
+                return self.fail("Could not locate the pointer's monitor. Select a region to capture instead.");
+            };
+            let (mon, image) = t.screens.into_iter().nth(index).expect("index from these screens");
+            shot.mode = "monitor".into();
+            shot.monitor = mon.name;
+            let code = self.deliver_image(image, shot, Some(mon.rect), false, t.job.pin, None);
+            crate::mem::trim();
+            return self.ended(code);
+        }
         let area = match t.mode {
             Mode::Rect(r) => {
                 shot.mode = "region".into();
                 r
-            }
-            Mode::Monitor => {
-                let at = desktop.cursor.map(|c| IPoint::new(c.x.round() as i32, c.y.round() as i32));
-                let mon = at.and_then(|p| t.screens.iter().find(|(m, _)| m.rect.contains(p))).unwrap_or(&t.screens[0]);
-                shot.mode = "monitor".into();
-                shot.monitor = mon.0.name.clone();
-                mon.0.rect
             }
             Mode::Window => match &desktop.active {
                 Some(w) => {
@@ -452,6 +460,14 @@ impl App {
         crate::mem::trim();
         self.ended(code);
     }
+}
+
+/// A known pointer must lie on exactly one output. Without a pointer,
+/// only a desktop with one output has a definite monitor to capture.
+fn pointer_monitor(at: Option<IPoint>, screens: impl Iterator<Item = IRect>) -> Option<usize> {
+    let mut matches = screens.enumerate().filter(|(_, rect)| at.is_none_or(|point| rect.contains(point)));
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
 }
 
 /// The notice that KWin's screenshot API couldn't take the screen on KDE,
@@ -487,6 +503,18 @@ fn fallback_note(used: &str, errors: &[String], replaced: bool) -> notify::Note 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_capture_requires_one_match() {
+        let left = IRect::new(-100, 0, 100, 100);
+        let right = IRect::new(0, 0, 100, 100);
+        let at = Some(IPoint::new(0, 20));
+        assert_eq!(pointer_monitor(at, [left, right].into_iter()), Some(1));
+        assert_eq!(pointer_monitor(at, [right, right].into_iter()), None);
+        assert_eq!(pointer_monitor(at, [left].into_iter()), None);
+        assert_eq!(pointer_monitor(None, [left, right].into_iter()), None);
+        assert_eq!(pointer_monitor(None, [left].into_iter()), Some(0));
+    }
 
     #[test]
     fn the_fallback_notice_says_why() {

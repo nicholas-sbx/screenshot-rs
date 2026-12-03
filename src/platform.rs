@@ -16,7 +16,7 @@ use crate::wayland::Wayland;
 use crate::x11::X11;
 
 /// A monitor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
     pub output: Output,
     /// connector name: DP-1, HDMI-A-1, ...
@@ -33,6 +33,11 @@ pub enum Output {
     Wayland(WlOutput),
     /// a RandR monitor, by its name's atom
     X11(u32),
+}
+
+/// Compare native output handles as well as their logical and pixel layout.
+pub(crate) fn same_layout(selected: &[Monitor], current: &[Monitor]) -> bool {
+    selected.len() == current.len() && selected.iter().all(|m| current.contains(m))
 }
 
 impl Monitor {
@@ -396,5 +401,21 @@ impl Display {
     /// When the display server's side wants the loop back.
     pub fn next_deadline(&self) -> Option<Instant> {
         each!(self, d => d.next_deadline())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_replacement_or_rescaling_invalidates_a_selection() {
+        let m = Monitor { output: Output::X11(1), name: "A".into(), rect: IRect::new(0, 0, 100, 100), scale: 1.0 };
+        let n = Monitor { output: Output::X11(2), name: "B".into(), rect: IRect::new(100, 0, 100, 100), scale: 1.0 };
+        let selected = [m.clone(), n.clone()];
+        assert!(same_layout(&selected, &[n.clone(), m.clone()]));
+        assert!(!same_layout(&selected, std::slice::from_ref(&m)));
+        assert!(!same_layout(&selected, &[Monitor { output: Output::X11(3), ..m.clone() }, n.clone()]));
+        assert!(!same_layout(&selected, &[Monitor { scale: 2.0, ..m }, n]));
     }
 }

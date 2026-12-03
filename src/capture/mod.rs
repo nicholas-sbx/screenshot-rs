@@ -40,6 +40,17 @@ impl Plan {
         self.monitors.iter().fold(IRect::default(), |acc, (_, r)| acc.united(r))
     }
 
+    /// A flattened desktop cannot identify which monitor supplied pixels
+    /// inside an overlap. Only named, per-output backends can do that.
+    pub(crate) fn require_separate_regions(&self) -> Result<(), String> {
+        for (i, (name, r)) in self.monitors.iter().enumerate() {
+            if let Some((other, _)) = self.monitors[i + 1..].iter().find(|(_, o)| r.intersects(o)) {
+                return Err(format!("Cannot identify {name} and {other} separately in a desktop image: the outputs overlap."));
+            }
+        }
+        Ok(())
+    }
+
     /// (with the pointer) for each picture wanted of a monitor.
     fn variants(&self) -> Vec<bool> {
         if self.both { vec![false, true] } else { vec![self.cursor] }
@@ -133,6 +144,7 @@ fn split_all(plan: &Plan, take: impl Fn(bool) -> Result<Image, String> + Sync) -
 /// A picture of the whole desktop, cut into each monitor's part (at the
 /// picture's scale).
 pub fn split(plan: &Plan, desktop: Image, cursor: bool) -> Result<Vec<Grabbed>, String> {
+    plan.require_separate_regions()?;
     let virt = plan.desktop();
     if plan.monitors.len() == 1 {
         return Ok(vec![Grabbed { monitor: 0, cursor, picture: desktop }]);
@@ -257,6 +269,18 @@ mod tests {
         assert_eq!(both.size(), (200, 100));
         assert_eq!((both.pixel(10, 10), both.pixel(150, 10)), (0xFF00_00FF, 0xFF00_FF00));
         assert!(compose(&screens, IRect::new(500, 500, 10, 10)).is_err());
+    }
+
+    #[test]
+    fn overlapping_outputs_cannot_be_split_from_one_flat_image() {
+        let plan = Plan {
+            monitors: vec![("A".into(), IRect::new(0, 0, 100, 50)), ("B".into(), IRect::new(80, 0, 100, 50))],
+            each_screen: false,
+            cursor: false,
+            both: false,
+        };
+        let desktop = Image::filled(180, 50, 0xFF102030).unwrap();
+        assert!(split(&plan, desktop, false).is_err());
     }
 
     #[test]
