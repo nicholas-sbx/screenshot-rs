@@ -240,6 +240,8 @@ grep -q "command: rect:100x50+0+0" "$work/tray.log" && pass "command forwarded" 
 [ $((after - before)) -ge 3 ] && pass "tray captures saved ($((after - before)))" || fail "tray saved $((after - before)) captures"
 grep -q "quit 0" "$work/tray-test.log" && grep -q "gone" "$work/tray-test.log" && pass "tray quits" || fail "tray didn't quit"
 
+python3 tests/tray-cli.py "$BIN" && pass "busy or incomplete tray replies never run a second command locally" || fail "tray CLI reply handling"
+
 # 10. A panel without the D-Bus tray (stalonetray): the icon goes in it
 # the old way (XEmbed), and its menu is Flatshot's own.
 if command -v stalonetray > /dev/null; then
