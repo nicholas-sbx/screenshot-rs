@@ -39,7 +39,8 @@ skrifa = "0.48"
 unicode-bidi = "0.3"
 unicode-segmentation = "1.12"
 # Barcodes: memory-safe decoders for what's on screen (untrusted input).
-rxing = { version = "0.9", default-features = false, features = ["encoding_rs", "decoders", "full_barcode_format_support", "multi_barcode_readers"] }
+# Upstream made chrono optional after 0.9.4. Use the decoder-only revision until the next release.
+rxing = { git = "https://github.com/rxing-core/rxing", rev = "1ccd966a82189c2fe3a54ebd5a1fd57ae582e087", default-features = false, features = ["encoding_rs", "decoders", "full_barcode_format_support", "multi_barcode_readers"] }
 # Image files.
 png = "0.18"
 jpeg-encoder = "0.7"
@@ -51,7 +52,7 @@ gif = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # System calls with safe wrappers; libc for the few rustix lacks.
-rustix = { version = "1", features = ["fs", "mm", "pipe", "net", "process", "thread", "event", "time", "stdio", "rand", "system"] }
+rustix = { version = "1.1.6", features = ["fs", "mm", "pipe", "net", "process", "thread", "event", "time", "stdio", "rand", "system"] }
 libc = "0.2"
 # X11 sessions (the keymap is compiled by libxkbcommon, as on Wayland).
 x11rb = { version = "0.14", default-features = false, features = ["randr", "shm", "xfixes", "xkb", "cursor", "resource_manager"] }
