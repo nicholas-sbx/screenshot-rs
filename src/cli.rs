@@ -44,7 +44,7 @@ pub enum Parsed {
 
 fn usage() -> String {
     format!(
-        "usage: flatshot-rs [-h] [-d SEC] [-f | -m | -w | -l | -r WxH+X+Y] [--pin] [--record] [--ocr] [--print-text] [-o FILE]\n\
+        "usage: flatshot-rs [-h] [-d SEC] [-f | -m | -w | -l | -r WxH+X+Y] [--pin] [--record] [--ocr | --copy-text] [--print-text] [-o FILE]\n\
          \x20               [-i FILE | --from-clipboard] [--backend {{{}}}]\n\
          \x20               [--no-copy] [--no-save] [--no-scan] [--tray] [--settings] [--recent] [--quit]\n\
          \x20               [--print-config] [--diagnose] [-v] [--version]",
@@ -64,7 +64,8 @@ options:
   --pin                 pin the result to the screen instead of saving it
   --record              choose an area and record it to a video (stops the recording in progress)
   --ocr                 copy the text in an area and print it to stdout (needs tesseract)
-  --print-text          print text copied from OCR or a code in this capture
+  --copy-text           copy the text in an area without printing it (needs tesseract)
+  --print-text          print recognized OCR or code text in this capture
   -o FILE, --output FILE
                         save to this file instead of the screenshot folder ('-' writes PNG to stdout)
   -i FILE, --image FILE
@@ -142,6 +143,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("", "--pin"),
     ("", "--record"),
     ("", "--ocr"),
+    ("", "--copy-text"),
     ("", "--print-text"),
     ("", "--no-copy"),
     ("", "--no-save"),
@@ -257,7 +259,11 @@ pub fn parse(argv: &[String]) -> Parsed {
                 "--last-region" => a.last_region = true,
                 "--pin" => a.pin = true,
                 "--record" => a.record = true,
-                "--ocr" => a.ocr = true,
+                "--ocr" => {
+                    a.ocr = true;
+                    a.print_text = true;
+                }
+                "--copy-text" => a.ocr = true,
                 "--print-text" => a.print_text = true,
                 "--no-copy" => a.no_copy = true,
                 "--no-save" => a.no_save = true,
@@ -287,7 +293,7 @@ pub fn parse(argv: &[String]) -> Parsed {
         return error("--from-clipboard and -i each open a picture: one or the other");
     }
     if a.ocr && (a.mode() != "region" || a.pin || a.record || a.image.is_some() || a.output.is_some()) {
-        return error("--ocr picks its area on screen; it doesn't combine with instant captures, --pin, --record, -i or -o");
+        return error("OCR picks its area on screen; it doesn't combine with instant captures, --pin, --record, -i or -o");
     }
     Parsed::Run(a)
 }
@@ -349,8 +355,11 @@ impl Args {
         if self.record {
             return Some(format!("record {}", fmt_delay(self.delay)));
         }
-        if self.ocr || self.print_text {
+        if self.print_text {
             return None; // Text output belongs to the invoking process.
+        }
+        if self.ocr {
+            return Some(format!("ocr {}", fmt_delay(self.delay)));
         }
         let mut mode = self.mode().to_string();
         if mode == "rect" {
@@ -403,11 +412,28 @@ mod tests {
         assert_eq!((a.delay, a.mode()), (2.0, "rect"));
         assert!(err(&["-f", "-m"]).contains("not allowed with argument -f/--full"));
         assert!(err(&["--record", "-f"]).contains("--record picks its area"));
-        assert!(err(&["--ocr", "--pin"]).contains("--ocr picks its area"));
+        assert!(err(&["--ocr", "--pin"]).contains("OCR picks its area"));
         assert!(run(&["--ocr", "-d", "1"]).ocr);
         assert!(err(&["--region", "nope"]).contains("expected WxH+X+Y"));
         assert!(err(&["--bogus"]).contains("unrecognized arguments"));
         assert!(err(&["--backend", "x"]).contains("invalid choice"));
+    }
+
+    #[test]
+    fn desktop_copy_action_does_not_request_stdout() {
+        let desktop = include_str!("../packaging/flatshot-rs.desktop");
+        let action = desktop.split_once("[Desktop Action CopyText]\n").unwrap().1.split("\n[").next().unwrap();
+        let command = action.lines().find_map(|line| line.strip_prefix("Exec=flatshot-rs ")).unwrap();
+        let args = run(&command.split_whitespace().collect::<Vec<_>>());
+        assert!(args.ocr);
+        assert!(!args.print_text);
+        assert_eq!(args.forwardable().as_deref(), Some("ocr 0"));
+
+        for flags in [&["--ocr", "--no-copy"][..], &["--copy-text", "--print-text", "--no-copy"]] {
+            let args = run(flags);
+            assert!(args.ocr && args.print_text && args.no_copy);
+            assert!(args.forwardable().is_none());
+        }
     }
 
     #[test]

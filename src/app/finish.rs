@@ -67,7 +67,7 @@ impl App {
             Outcome::OpenLink(url) => {
                 // (only http(s), mailto: and the like are offered as links)
                 if !util::spawn(&["xdg-open", &url]) {
-                    crate::warn!("could not open {url}");
+                    crate::warn!("could not launch xdg-open for the scanned link");
                 }
                 0
             }
@@ -124,6 +124,9 @@ impl App {
 
     /// Own the clipboard for what `outcome` copies, before the overlays go.
     fn claim_clipboard(&mut self, outcome: &Outcome) -> Option<Arc<Slot>> {
+        if self.no_copy {
+            return None;
+        }
         let mimes = match outcome {
             Outcome::Image { pin: false, .. } => match self.cfg.clipboard.as_str() {
                 "image" => vec!["image/png".to_string()],
@@ -158,11 +161,14 @@ impl App {
     }
 
     pub(super) fn copy_text(&mut self, text: &str, slot: Option<Arc<Slot>>) -> bool {
-        self.fill_clipboard(text_mimes(), Arc::new(text.as_bytes().to_vec()), slot)
+        !self.no_copy && self.fill_clipboard(text_mimes(), Arc::new(text.as_bytes().to_vec()), slot)
     }
 
     /// Text copied while a session goes on (a code's text from the picker...).
     pub(super) fn copy_now(&mut self, text: &str) {
+        if self.no_copy {
+            return;
+        }
         let slot = Slot::ready(Arc::new(text.as_bytes().to_vec()));
         if !self.dpy.offer(text_mimes(), slot) {
             crate::warn!("could not copy: no clipboard");

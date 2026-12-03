@@ -74,6 +74,8 @@ pub struct App {
     one_shot: bool,
     /// An explicit CLI request for recognized text on its own stdout.
     print_text: bool,
+    /// A one-off --no-copy suppresses text as well as image clipboard writes.
+    no_copy: bool,
     /// a one-off capture's exit code, once its session is over
     finished: Option<i32>,
     /// until when it stays to serve the clipboard
@@ -517,6 +519,7 @@ fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoo
         output_file,
         one_shot: true,
         print_text: false,
+        no_copy: false,
         finished: None,
         hold_until: None,
         paste_rx: None,
@@ -589,7 +592,8 @@ pub fn run_once(args: &Args) -> i32 {
         Ok(x) => x,
         Err(code) => return code,
     };
-    app.print_text = args.ocr || args.print_text;
+    app.print_text = args.print_text;
+    app.no_copy = args.no_copy;
     if args.no_copy {
         app.cfg.clipboard = "none".into();
     }

@@ -209,15 +209,23 @@ if command -v tesseract > /dev/null; then
     $BIN --settings -v > "$work/settings2.log" 2>&1 &
     settings=$!
     up "$work/settings2.log" || true
-    $BIN --ocr -v > "$work/ocr.log" 2>&1 &
-    pid=$!
-    up "$work/ocr.log" || true
-    $EX/inject move 300 300 sleep 200 drag 0 30 240 220
-    finish $pid 30
-    kill $settings 2>/dev/null || true
-    [ $code = 0 ] && pass "--ocr exited 0" || { fail "--ocr exited $code"; cat "$work/ocr.log"; }
+    read_area() {
+        "$BIN" "$@" -v > "$work/ocr.out" 2> "$work/ocr.log" &
+        local pid=$!
+        up "$work/ocr.log" || true
+        $EX/inject move 300 300 sleep 200 drag 0 30 240 220
+        finish "$pid" 30
+        [ "$code" = 0 ] && pass "$* exited 0" || { fail "$* exited $code"; cat "$work/ocr.log"; }
+    }
+    read_area --copy-text
     text=$(wl-paste --no-newline 2>/dev/null || true)
-    case "$text" in *Capture*Recording*) pass "text copied from the screen" ;; *) fail "the text copied: '$text'"; tail -n 5 "$work/ocr.log" ;; esac
+    case "$text" in *Capture*Recording*) pass "text copied from the screen" ;; *) fail "unexpected OCR clipboard" ;; esac
+    [ ! -s "$work/ocr.out" ] && pass "copy-only OCR has no stdout" || fail "copy-only OCR wrote to stdout"
+    printf 'previous clipboard' | wl-copy
+    read_area --ocr --no-copy
+    case "$(cat "$work/ocr.out")" in *Capture*Recording*) pass "explicit OCR prints text" ;; *) fail "missing OCR stdout" ;; esac
+    [ "$(wl-paste --no-newline)" = 'previous clipboard' ] && pass "--no-copy preserved clipboard" || fail "OCR changed clipboard"
+    kill "$settings" 2>/dev/null || true
 else
     echo "skip: copying text (no tesseract)"
 fi

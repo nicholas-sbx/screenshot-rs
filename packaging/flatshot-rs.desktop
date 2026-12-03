@@ -34,7 +34,7 @@ Exec=flatshot-rs --pin
 
 [Desktop Action CopyText]
 Name=Copy Text from Screen
-Exec=flatshot-rs --ocr
+Exec=flatshot-rs --copy-text
 
 [Desktop Action AnnotateClipboard]
 Name=Annotate Clipboard Image
