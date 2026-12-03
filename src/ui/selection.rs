@@ -144,7 +144,9 @@ impl Selection {
     /// The drawings at `pos`, topmost first (`scale`: screen pixels per unit).
     pub fn hits(d: &dyn Drawings, pos: Point, scale: f32) -> Vec<usize> {
         let slack = 5.0 / scale;
-        (0..d.count()).rev().filter(|&i| !d.get(i).hidden && d.get(i).contains(pos, slack)).collect()
+        let mut hits: Vec<_> = (0..d.count()).rev().filter(|&i| !d.get(i).hidden && d.get(i).contains(pos, slack)).collect();
+        hits.sort_by_key(|&i| std::cmp::Reverse(d.get(i).order));
+        hits
     }
 
     // -- handles ---------------------------------------------------------------
@@ -358,6 +360,9 @@ impl Selection {
     /// The toolbar's colour or size, for the selected drawing. True if there
     /// was one.
     pub fn restyle(&mut self, d: &mut dyn DrawingsMut, color: Option<Color>, size: Option<usize>) -> bool {
+        if self.held.is_some() {
+            return false; // the unfinished gesture owns its undo step
+        }
         let Some(i) = self.index(d) else { return false };
         let shape = d.get(i);
         // (pixelate and blur have no colour)

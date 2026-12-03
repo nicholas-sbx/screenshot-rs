@@ -337,6 +337,27 @@ impl Overlay {
         drawn
     }
 
+    /// The same layer order for incremental damage and for live painting.
+    fn visible_layers<'a>(&'a self, st: &'a State) -> Vec<(Id, &'a Shape)> {
+        if st.drawings_hidden() {
+            return Vec::new();
+        }
+        let mut drawn: Vec<_> = self
+            .annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.hidden)
+            .map(|(i, s)| (Id::Annotation(i), s))
+            .chain(self.foreign.iter().enumerate().map(|(i, s)| (Id::Foreign(i), s)))
+            .chain(self.active.iter().map(|s| (Id::Active, s)))
+            .chain(self.selection.moving().map(|s| (Id::Moving, s)))
+            .chain(self.foreign_live.iter().enumerate().map(|(i, s)| (Id::ForeignLive(i), s)))
+            .chain(st.text_edit.iter().filter(|(o, _)| *o == self.index).map(|(_, s)| (Id::TextEdit, s)))
+            .collect();
+        drawn.sort_by_key(|(_, s)| s.order);
+        drawn
+    }
+
     fn draw_annotations(&self, out: &mut Image, phys: IRect) {
         if self.undrawn() {
             return; // (the capture is opaque as it is)
@@ -484,21 +505,14 @@ impl Overlay {
         } else {
             None
         };
-        let shown = !st.drawings_hidden();
-        for (i, s) in self.annotations.iter().enumerate().filter(|_| shown) {
-            elements.push(Element { id: Id::Annotation(i), bounds: self.dev(s.bounds(), 2), key: shape_key(s, i) });
-        }
-        if let Some(s) = self.active.as_ref().filter(|_| shown) {
-            elements.push(Element { id: Id::Active, bounds: self.dev(s.bounds(), 2), key: shape_key(s, usize::MAX) });
-        }
-        if let Some(s) = self.selection.moving().filter(|_| shown) {
-            elements.push(Element { id: Id::Moving, bounds: self.dev(s.bounds(), 2), key: shape_key(s, usize::MAX - 2) });
-        }
-        for (i, s) in self.foreign.iter().enumerate().filter(|_| shown) {
-            elements.push(Element { id: Id::Foreign(i), bounds: self.dev(s.bounds(), 2), key: shape_key(s, i) });
-        }
-        for (i, s) in self.foreign_live.iter().enumerate().filter(|_| shown) {
-            elements.push(Element { id: Id::ForeignLive(i), bounds: self.dev(s.bounds(), 2), key: shape_key(s, i) });
+        let mut lower = DefaultHasher::new();
+        for (id, s) in self.visible_layers(st) {
+            let own = shape_key(s);
+            // A sampled output can change far outside the edited input's
+            // bounds, including through another sampling effect below it.
+            let key = if s.samples_picture() { hash(&(own, lower.finish())) } else { own };
+            elements.push(Element { id, bounds: self.dev(s.bounds(), 2), key });
+            (id, own).hash(&mut lower);
         }
         if st.tool == Tool::Select
             && let Some(r) = self.selection.frame_bounds(&self.annotations, 1.0)
@@ -510,18 +524,12 @@ impl Overlay {
             && let Some(s) = &self.foreign_frame
         {
             let r = Selection::frame_bounds_of(s, 1.0);
-            elements.push(Element { id: Id::ForeignFrame, bounds: self.dev(r, 2), key: hash(&(shape_key(s, 0), st.theme_key)) });
+            elements.push(Element { id: Id::ForeignFrame, bounds: self.dev(r, 2), key: hash(&(shape_key(s), st.theme_key)) });
         }
         if st.tool == Tool::Select
             && let Some(t) = self.trash
         {
             elements.push(Element { id: Id::Trash, bounds: self.dev(t, 2), key: hash(&(rect_key(t), st.theme_key)) });
-        }
-        if let Some((o, s)) = &st.text_edit
-            && *o == self.index
-            && shown
-        {
-            elements.push(Element { id: Id::TextEdit, bounds: self.dev(s.bounds(), 2), key: shape_key(s, usize::MAX - 1) });
         }
         let picking = self.picking(st);
         if region {
@@ -835,21 +843,17 @@ impl Overlay {
         let hover = self.hovered(st);
         let dim = self.dim(st);
         let hole = dim.and_then(|_| selection.or(hover.map(|h| self.window_outline(st, h.0, h.1))).map(|f| self.hole_rect(f)));
-        let drawn: Vec<&Shape> = self
-            .stacked()
-            .into_iter()
-            .chain(self.active.iter())
-            .chain(self.selection.moving())
-            .chain(self.foreign_live.iter())
-            .chain(st.text_edit.iter().filter(|(o, _)| *o == self.index).map(|(_, s)| s))
-            .filter(|s| !st.drawings_hidden() && self.dev(s.bounds(), 2).intersects(&region))
-            .collect();
+        let mut drawn = self.visible_layers(st);
+        // A visible sampling effect can read lower shapes outside the damaged tile.
+        if !drawn.iter().any(|(_, s)| s.samples_picture() && self.dev(s.bounds(), 2).intersects(&region)) {
+            drawn.retain(|(_, s)| self.dev(s.bounds(), 2).intersects(&region));
+        }
         // 1. The picture, shaded outside the focus unless drawings come first.
         let shade_now = if drawn.is_empty() { dim } else { None };
         copy_background_parallel(target, region_local, &self.base, region, shade_now, hole);
         if !drawn.is_empty() {
             let mut p = Painter::for_region(target.pixmap_mut(), self.dpr, origin);
-            crate::ui::shapes::paint_all(&mut p, drawn.iter().copied(), &self.base, self.dpr);
+            crate::ui::shapes::paint_all(&mut p, drawn.into_iter().map(|(_, s)| s), &self.base, self.dpr);
             drop(p);
             if let Some(d) = dim {
                 shade(target, region_local, region, d, hole);
@@ -1515,7 +1519,7 @@ fn shade_row(row: &mut [u8], x0: i32, y: i32, dim: Color, hole: Option<IRect>) {
 
 // -- the scene ----------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Id {
     Annotation(usize),
     Active,
@@ -1566,10 +1570,14 @@ fn rect_key(r: Rect) -> (i32, i32, i32, i32) {
 }
 
 /// A key for how a shape looks: its kind, geometry, colour, size, state.
-fn shape_key(s: &Shape, index: usize) -> u64 {
+pub(super) fn shape_key(s: &Shape) -> u64 {
     use crate::ui::shapes::Kind;
     let mut h = DefaultHasher::new();
-    index.hash(&mut h);
+    std::mem::discriminant(&s.kind).hash(&mut h);
+    s.order.hash(&mut h);
+    if let Kind::Pixelate(_, seed) | Kind::Blur(_, seed) = s.kind {
+        seed.hash(&mut h);
+    }
     s.color.hash(&mut h);
     s.size.hash(&mut h);
     s.hidden.hash(&mut h);
@@ -1627,10 +1635,12 @@ fn panel_key(p: &RecordPanel) -> u64 {
 /// The text at `at` among `drawings`, if it's the topmost drawing there.
 pub fn topmost_text(drawings: &dyn crate::ui::selection::Drawings, at: Point) -> Option<usize> {
     let top = Selection::hits(drawings, at, 1.0).first().copied().or_else(|| {
-        (0..drawings.count()).rev().find(|&i| {
-            let s = drawings.get(i);
-            !s.hidden && s.as_text().is_some_and(|t| t.contains(at, s.size))
-        })
+        (0..drawings.count())
+            .filter(|&i| {
+                let s = drawings.get(i);
+                !s.hidden && s.as_text().is_some_and(|t| t.contains(at, s.size))
+            })
+            .max_by_key(|&i| drawings.get(i).order)
     })?;
     drawings.get(top).as_text().is_some().then_some(top)
 }

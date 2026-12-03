@@ -1010,13 +1010,32 @@ impl Session {
         }
     }
 
+    /// A keyboard capture can arrive before pointer release. Commit what is
+    /// currently visible, just like release, before taking any output snapshot.
+    fn finish_capture_drawings(&mut self) -> bool {
+        if self.overlays.iter().any(|ov| ov.active.as_ref().is_some_and(|s| !s.is_valid())) {
+            return false;
+        }
+        for o in 0..self.overlays.len() {
+            if let Some(shape) = self.overlays[o].active.take() {
+                self.commit_shape(o, shape);
+            }
+            let ov = &mut self.overlays[o];
+            let before = ov.annotations.len();
+            if ov.selection.release(&mut ov.annotations) && ov.annotations.len() > before {
+                self.record(o);
+            }
+        }
+        self.commit_text();
+        true
+    }
+
     /// Capture `area` (global logical), which crosses monitors: from every
     /// monitor's picture, with its drawings.
     fn capture_span(&mut self, area: IRect, window: Option<usize>) {
-        if self.done {
+        if self.done || !self.finish_capture_drawings() {
             return;
         }
-        self.commit_text();
         self.clock.step("chosen", "");
         let area = area.intersected(&self.virtual_rect);
         let image = match self.render_desktop(area, true) {
@@ -1508,7 +1527,9 @@ impl Session {
     /// Something was drawn on overlay `o`: it goes on top of every
     /// monitor's drawings.
     fn record(&mut self, o: usize) {
-        if let Some(s) = self.overlays[o].annotations.last_mut() {
+        if let Some(s) = self.overlays[o].annotations.last_mut()
+            && s.order == u64::MAX
+        {
             self.stacked += 1;
             s.order = self.stacked;
         }
@@ -1623,7 +1644,7 @@ impl Session {
                 let ov = &self.overlays[k];
                 (k, ov.annotations.len()).hash(&mut h);
                 for s in &ov.annotations {
-                    s.hidden.hash(&mut h);
+                    super::overlay::shape_key(s).hash(&mut h);
                 }
             }
             h.finish()
@@ -1826,10 +1847,9 @@ impl Session {
     /// Capture `rect` (logical, None: the whole monitor) of overlay `o`;
     /// `window` when it's a window that was clicked.
     fn capture(&mut self, o: usize, rect: Option<Rect>, window: Option<usize>) {
-        if self.done {
+        if self.done || !self.finish_capture_drawings() {
             return;
         }
-        self.commit_text();
         // (the other monitors' drawings that reach this one, as they are now)
         self.share_drawings(o);
         self.clock.step("chosen", "");
