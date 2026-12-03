@@ -84,7 +84,7 @@ pub fn grab(backend: &str, plan: &Plan) -> Result<Vec<Grabbed>, Failure> {
         "kwin" => grab_kwin(plan),
         // There is no cursor option on the screenshot portal. One request
         // avoids a second permission dialog for the same overlay.
-        "portal" => split(plan, portal::screenshot()?, plan.cursor && !plan.both),
+        "portal" => return split(plan, portal::screenshot()?, plan.cursor && !plan.both).map_err(Failure::Failed),
         "grim" | "spectacle" | "gnome-screenshot" => {
             // grim can be asked twice at once; the others once (no switch).
             let plan = if plan.both && backend != "grim" { Plan { both: false, cursor: false, ..plan.clone() } } else { plan.clone() };
@@ -92,7 +92,7 @@ pub fn grab(backend: &str, plan: &Plan) -> Result<Vec<Grabbed>, Failure> {
         }
         other => Err(format!("unknown capture backend {other}")),
     }
-    .map_err(Failure::Failed)
+    .map_err(Failure::Retryable)
 }
 
 fn grab_kwin(plan: &Plan) -> Result<Vec<Grabbed>, String> {

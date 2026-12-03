@@ -249,6 +249,10 @@ impl App {
                     p.source = Source::Worker(rx);
                     return true;
                 }
+                Err(e) if backend == "portal" => {
+                    self.fail(&format!("could not start the portal capture: {e}"));
+                    return false;
+                }
                 Err(e) => p.errors.push(format!("{backend}: {e}")),
             }
         }
@@ -271,14 +275,15 @@ impl App {
                     }
                 }
                 match err {
-                    Some(e) => Err(Failure::Failed(e)),
+                    Some(e) => Err(Failure::Retryable(e)),
                     None => Ok(out),
                 }
             }
             Source::Worker(rx) => match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Failed("the capture stopped".into())),
+                Err(mpsc::TryRecvError::Disconnected) if p.backend == "portal" => Err(Failure::Failed("the portal capture stopped".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Retryable("the capture stopped".into())),
             },
             Source::Window(rx) => {
                 let r = match rx.try_recv() {
@@ -304,7 +309,8 @@ impl App {
         match result {
             Ok(grabbed) => self.captured(p, grabbed),
             Err(Failure::Cancelled) => self.finish(crate::ui::session::Outcome::Cancelled),
-            Err(Failure::Failed(e)) => {
+            Err(Failure::Failed(e)) => self.fail(&format!("{}: {e}", p.backend)),
+            Err(Failure::Retryable(e)) => {
                 p.errors.push(format!("{}: {e}", p.backend));
                 if self.next_backend(&mut p) {
                     self.pending = Some(p);

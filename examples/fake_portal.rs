@@ -10,6 +10,8 @@
 //! session they were bound in).
 //! FAKE_PORTAL_SAVE=PATH: a Save dialog answers with PATH, as if it were
 //! chosen (without it, the dialog is cancelled).
+//! FAKE_PORTAL_SCREENSHOT=CODE: provide the screenshot interface and
+//! answer with this response code (no screen or image is ever read).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -148,6 +150,24 @@ impl Files {
     }
 }
 
+struct Screenshot(u32);
+
+#[zbus::interface(name = "org.freedesktop.portal.Screenshot")]
+impl Screenshot {
+    fn screenshot(
+        &self,
+        _parent_window: String,
+        options: HashMap<String, OwnedVariant>,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &zbus::Connection,
+    ) -> OwnedObjectPath {
+        let request = format!("{PATH}/request/{}/{}", sender_part(&header), text(&options, "handle_token"));
+        println!("portal: screenshot response {}", self.0);
+        respond_with(conn, request.clone(), self.0, HashMap::new());
+        OwnedObjectPath::try_from(request).unwrap()
+    }
+}
+
 struct ScreenCast;
 
 #[zbus::interface(name = "org.freedesktop.portal.ScreenCast")]
@@ -229,16 +249,17 @@ impl Registry {
 }
 
 fn main() {
-    let _conn = zbus::block_on(
-        zbus::connection::Builder::session()
-            .name("org.freedesktop.portal.Desktop")
-            .serve_at(PATH, Shortcuts)
-            .serve_at(PATH, Files)
-            .serve_at(PATH, ScreenCast)
-            .serve_at(PATH, Registry)
-            .build(),
-    )
-    .unwrap();
+    let builder = zbus::connection::Builder::session()
+        .name("org.freedesktop.portal.Desktop")
+        .serve_at(PATH, Shortcuts)
+        .serve_at(PATH, Files)
+        .serve_at(PATH, ScreenCast)
+        .serve_at(PATH, Registry);
+    let builder = match std::env::var("FAKE_PORTAL_SCREENSHOT") {
+        Ok(code) => builder.serve_at(PATH, Screenshot(code.parse().unwrap())),
+        Err(_) => builder,
+    };
+    let _conn = zbus::block_on(builder.build()).unwrap();
     println!("fake portal ready");
     loop {
         std::thread::park();
