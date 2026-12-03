@@ -128,6 +128,7 @@ pub fn save(image: &Image, cfg: &Config, explicit: Option<&str>, shot: &Shot) ->
 /// Write `bytes` to a new file at `path`, or `name_1`, `name_2`, ... if it
 /// exists: never over a file (or through a link) already there.
 pub fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    crate::output::file_name(path)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }

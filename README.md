@@ -136,6 +136,12 @@ The keys can be changed in Settings → Shortcuts → Keys in Flatshot RS (so ca
   - **Beautify** (<kbd>Ctrl</kbd>+<kbd>B</kbd>): the picture on a background (a colour, its own edge colour, a gradient, a blurred copy of itself or an image), with padding, rounded corners, a soft shadow and a fixed shape (1:1, 4:3, 16:9) if you like, shown as you work and saved at full resolution. Save styles as presets. The capture toolbar's Beautify button (<kbd>Ctrl</kbd>+<kbd>B</kbd> there too), or Settings → After capture → Beautify, puts every capture on the style you used last.
   - The zoom is at the bottom right: out and in, a slider, the zoom itself (click it for a list) and fit. **Save** is highlighted while there are unsaved changes, greyed out when there are none. The window can't be made so small that its bars overlap.
 
+### Saving to a named file
+
+Screenshot `-o`, editor Save, and Save As publish complete files with owner-only access. Replacing an existing picture does not copy its sharing permissions; share the new file explicitly if needed. Flatshot won't replace a read-only file, a file belonging to someone else, or a special file such as a pipe. A final symlink you own at an output name is replaced, not followed. Saving back to an opened picture keeps the directory and filename resolved when you opened it.
+
+If other accounts can swap entries in the destination directory, choose a fresh filename instead of overwriting. New files there require Linux unnamed temporary-file support on that filesystem. Automatically suggested editor names never overwrite an existing entry.
+
 ### Captures and the tray
 
 - **The active window on KDE** is KWin's picture of the window itself: nothing covering it shows up, parts off screen are kept, and its rounded corners and shadow come out transparent (JPEG fills them in white). Settings → Capture → Window capture turns the title bar and borders, and the shadow, on or off. Clicking a window in the overlay still takes it from the frozen screen, as you see it.
