@@ -128,6 +128,7 @@ pub fn save(image: &Image, cfg: &Config, explicit: Option<&str>, shot: &Shot) ->
 /// Write `bytes` to a new file at `path`, or `name_1`, `name_2`, ... if it
 /// exists: never over a file (or through a link) already there.
 pub fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    crate::output::file_name(path)?;
     if let Some(dir) = path.parent() {
         crate::output::create_media_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -328,7 +329,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
-        assert_eq!(write_unique(&p, b"b").unwrap(), dir.join("Shot_1.png"));
+        // A user may have chosen to share both the folder and an older shot.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let next = write_unique(&p, b"b").unwrap();
+        assert_eq!(next, dir.join("Shot_1.png"));
+        assert_eq!(std::fs::metadata(&next).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o644);
         assert_eq!(std::fs::read(&p).unwrap(), b"a");
         // A link in the way is not followed.
         std::os::unix::fs::symlink("/etc/passwd", dir.join("Shot_2.png")).unwrap();

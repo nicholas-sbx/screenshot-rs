@@ -5,7 +5,8 @@
 # ffmpeg's x11grab and the bar outside the area, instant captures, and the
 # tray app against stand-ins for KDE's services.
 #
-# Needs Xvfb, ffmpeg (with x11grab) and dbus (dbus-run-session).
+# Needs Xvfb, ffmpeg (with x11grab), dbus (dbus-run-session) and a writable
+# second filesystem for recording staging (default: /dev/shm).
 #
 # Run from the repository root after `cargo build --bins --examples`. BIN
 # picks the flatshot binary (default target/debug/flatshot-rs).
@@ -61,17 +62,30 @@ Xvfb ":$n" -screen 0 1600x1000x24 -nolisten tcp > "$work/xvfb.log" 2>&1 &
 xvfb_pid=$!
 trap 'kill $xvfb_pid 2>/dev/null || true; rm -rf "$work"' EXIT
 for _ in $(seq 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
+# Start the recorder on a different device so its final placement must copy.
+# mktemp -d creates the test-owned cache with mode 0700.
+record_cache=$(mktemp -d "${FLATSHOT_TEST_OTHER_FS:-/dev/shm}/flatshot-x11.XXXXXXXX")
+trap 'kill $xvfb_pid 2>/dev/null || true; rm -rf "$work" "$record_cache"' EXIT
+if [ "$(stat -c %d "$record_cache")" = "$(stat -c %d "$work")" ]; then
+    echo "Recording test needs a second filesystem. Set FLATSHOT_TEST_OTHER_FS to a mount distinct from TMPDIR." >&2
+    exit 1
+fi
 export DISPLAY=":$n"
 echo "Xvfb is up on $DISPLAY"
 
 # 1. The overlay: drag a region (not copied: the run ends as soon as it's saved).
-$BIN -v --no-copy > "$work/region.log" 2>&1 &
+(umask 022; exec $BIN -v --no-copy) > "$work/region.log" 2>&1 &
 pid=$!
 up "$work/region.log" || true
 $EX/xinject move 500 400 sleep 200 drag 100 100 300 200
 finish $pid
 if [ $code = 0 ]; then pass "region capture exited 0"; else fail "region capture exited $code"; cat "$work/region.log"; fi
 expect_size "region capture" "$(newest)" "200 100"
+if [ "$(stat -c %a "$(newest)")" = 600 ] && [ "$(stat -c %a "$shots")" = 700 ]; then
+    pass "automatic screenshot and new capture folder are private"
+else
+    fail "expected mode 600 for the screenshot and 700 for its folder"
+fi
 grep -q "first frame" "$work/region.log" && pass "overlay drew its first frame" || fail "no first frame"
 
 # 2. Copied: with no clipboard manager nor xclip, the run stays to serve
@@ -196,14 +210,20 @@ video_check() { # what, file, "WxH"
     if [ "$got" = "$3" ] && python3 -c "import sys; sys.exit(0 if float('$len' or 0) > 0.5 else 1)"; then pass "$1 ($got, ${len}s)"; else fail "$1: $2 is '$got', ${len}s"; fi
 }
 rm -f "$work/record.code"
-(code=0; $BIN --record --no-copy -v > "$work/record.log" 2>&1 || code=$?; echo $code > "$work/record.code") &
+(umask 022; code=0; XDG_CACHE_HOME="$record_cache" $BIN --record --no-copy -v > "$work/record.log" 2>&1 || code=$?; echo $code > "$work/record.code") &
 up "$work/record.log" || true
 $EX/xinject move 400 300 sleep 200 drag 300 200 900 600 sleep 400 key Return sleep 2000
 screen "$work/recording.png"
 $EX/xinject move 641 641 sleep 200 click 641 641
 for _ in $(seq 150); do [ -s "$work/record.code" ] && break; sleep 0.1; done
 [ "$(cat "$work/record.code" 2>/dev/null)" = 0 ] && pass "recording stopped from the bar" || { fail "recording didn't end well"; cat "$work/record.log"; }
-video_check "x11grab video" "$(ls -t "$work"/videos/* 2>/dev/null | head -n1)" "600x400"
+video=$(ls -t "$work"/videos/* 2>/dev/null | head -n1 || true)
+video_check "x11grab video" "$video" "600x400"
+if [ "$(stat -c %a "$video")" = 600 ] && [ "$(stat -c %a "$work/videos")" = 700 ]; then
+    pass "recording copied across filesystems with private file and folder modes"
+else
+    fail "expected mode 600 for the copied recording and 700 for its folder"
+fi
 
 # 8. Instant captures.
 $BIN -f --no-copy > /dev/null && expect_size "all screens" "$(newest)" "1600 1000" || fail "--full failed"
@@ -211,6 +231,27 @@ $BIN -r 320x240+10+20 --no-copy > /dev/null && expect_size "exact region" "$(new
 $BIN -l --no-copy > /dev/null && expect_size "last region" "$(newest)" "320 240" || fail "--last-region failed"
 $BIN -m --no-copy > /dev/null && expect_size "current monitor" "$(newest)" "1600 1000" || fail "--monitor failed"
 $BIN -r 64x48+0+0 -o - --no-copy > "$work/stdout.png" && expect_size "PNG to stdout" "$work/stdout.png" "64 48" || fail "-o - failed"
+
+# The regular CLI output path publishes a private replacement and refuses
+# read-only files and directory-only spellings without modifying them.
+chosen=$work/explicit.png
+printf old > "$chosen"; chmod 664 "$chosen"
+if $BIN -r 64x48+0+0 --no-copy -o "$chosen" >/dev/null && [ "$(stat -c %a "$chosen")" = 600 ]; then
+    expect_size "private explicit replacement" "$chosen" "64 48"
+else
+    fail "explicit replacement failed or granted non-owner access"
+fi
+printf keep > "$chosen"; chmod 444 "$chosen"
+if $BIN -r 64x48+0+0 --no-copy -o "$chosen" >/dev/null 2>&1 || [ "$(cat "$chosen")" != keep ]; then
+    fail "read-only output was not preserved"
+else
+    pass "read-only output refused"
+fi
+if $BIN -r 64x48+0+0 --no-copy -o "$work/missing/shot.png/." >/dev/null 2>&1 || [ -e "$work/missing" ]; then
+    fail "directory-only output not rejected before creating parents"
+else
+    pass "directory-only output refused"
+fi
 
 # 9. The tray app, with stand-ins for KDE's services (as on KDE's X11 session).
 cat > "$work/tray.sh" <<SH
