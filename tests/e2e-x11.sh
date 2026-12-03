@@ -221,7 +221,9 @@ FAKE_KDE_PRESS="screen@1500" FAKE_KDE_MENU="Capture last region@2500" $EX/fake_k
 sleep 0.4
 $BIN --tray -v > "$work/tray.log" 2>&1 &
 sleep 3.5
-$BIN -r 100x50+0+0 > "$work/forwarded.log" 2>&1; echo "forwarded \$?" >> "$work/tray-test.log"
+# A shortcut launched with both display variables must still reach this
+# X11 tray when capture is explicitly forced to X11.
+FLATSHOT_PLATFORM=x11 WAYLAND_DISPLAY=wayland-nested $BIN -r 100x50+0+0 > "$work/forwarded.log" 2>&1; echo "forwarded \$?" >> "$work/tray-test.log"
 sleep 1
 $BIN --quit; echo "quit \$?" >> "$work/tray-test.log"
 sleep 1

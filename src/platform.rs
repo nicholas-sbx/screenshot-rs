@@ -3,6 +3,7 @@
 //! recording's controls), draws them from what the UI paints, and reports
 //! their input in logical pixels, by whose surface it is.
 
+use std::ffi::OsString;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
@@ -14,6 +15,27 @@ use crate::image::{Canvas, Image};
 use crate::ui::session::{CursorShape, Waker};
 use crate::wayland::Wayland;
 use crate::x11::X11;
+
+/// The selected backend and *its* display name, if exported. A forced
+/// backend never falls back to the other backend's name. IPC and capture
+/// must agree on this even in an Xwayland or nested desktop.
+pub(crate) enum DisplayEndpoint {
+    Wayland(Option<OsString>),
+    X11(Option<OsString>),
+}
+
+impl DisplayEndpoint {
+    pub(crate) fn select(get: &impl Fn(&str) -> Option<OsString>) -> Self {
+        let wayland = get("WAYLAND_DISPLAY").filter(|d| !d.is_empty());
+        let x11 = get("DISPLAY").filter(|d| !d.is_empty());
+        match get("FLATSHOT_PLATFORM").as_deref().and_then(|p| p.to_str()) {
+            Some("x11") => Self::X11(x11),
+            Some("wayland") => Self::Wayland(wayland),
+            _ if wayland.is_none() && x11.is_some() => Self::X11(x11),
+            _ => Self::Wayland(wayland),
+        }
+    }
+}
 
 /// A monitor.
 #[derive(Clone, Debug)]

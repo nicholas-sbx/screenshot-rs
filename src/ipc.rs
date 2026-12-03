@@ -4,11 +4,13 @@
 //! The socket lives in a folder only this user can enter
 //! (`$XDG_RUNTIME_DIR/flatshot-rs`), and both ends check that the other runs
 //! as the same user (SO_PEERCRED), so no other account can talk to the tray
-//! or pose as it. A lock file makes sure only one tray app serves.
+//! or pose as it. Each graphical session has its own socket and single-instance lock.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -58,8 +60,66 @@ fn secure_dir(dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Include the login session (when supplied) and the active graphical backend.
+/// A nested compositor can share the outer login ID. Xwayland's DISPLAY,
+/// however, need not be exported to every Wayland client.
+#[derive(Clone)]
+struct Session(String);
+
+impl Session {
+    fn current() -> io::Result<Self> {
+        // The Wayland client library consumes WAYLAND_SOCKET on connection.
+        // Keep the routing decision made before the tray opens its display.
+        static SESSION: std::sync::OnceLock<io::Result<Session>> = std::sync::OnceLock::new();
+        SESSION.get_or_init(|| Self::from_env(|key| std::env::var_os(key))).as_ref().cloned().map_err(|e| io::Error::new(e.kind(), e.to_string()))
+    }
+
+    fn from_env(get: impl Fn(&str) -> Option<OsString>) -> io::Result<Self> {
+        use crate::platform::DisplayEndpoint;
+        let missing = || io::Error::other("missing graphical display identity");
+        let (backend, display) = match DisplayEndpoint::select(&get) {
+            DisplayEndpoint::X11(name) => ("x", name.ok_or_else(missing)?),
+            DisplayEndpoint::Wayland(name) => {
+                if get("WAYLAND_SOCKET").is_some() {
+                    return Err(io::Error::other("inherited Wayland connection has no stable display identity"));
+                }
+                let mut path = PathBuf::from(name.ok_or_else(missing)?);
+                if path.is_relative() {
+                    let runtime = get("XDG_RUNTIME_DIR")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .ok_or_else(|| io::Error::other("relative Wayland display without absolute runtime directory"))?;
+                    path = runtime.join(path);
+                }
+                ("w", path.into_os_string())
+            }
+        };
+        let login = get("XDG_SESSION_ID").unwrap_or_default();
+        let (login, display) = (login.as_bytes(), display.as_bytes());
+        if login.len() + display.len() > 1024 {
+            return Err(io::Error::other("graphical session identity too long"));
+        }
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+        Ok(Self(format!("{backend}-{}-{}", hex(login), hex(display))))
+    }
+
+    // Stable, fixed-length names fit sockaddr_un. The server compares the
+    // full identity before dispatch, even if two names happen to collide.
+    fn basename(&self) -> String {
+        let hash = self.0.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+        format!("ipc-{hash:016x}")
+    }
+
+    fn command<'a>(&self, line: &'a str) -> Option<&'a str> {
+        let (session, command) = line.split_once(' ')?;
+        (session == self.0).then_some(command)
+    }
+}
+
 pub fn socket_path() -> io::Result<PathBuf> {
-    Ok(runtime_dir()?.join("ipc"))
+    Ok(runtime_dir()?.join(Session::current()?.basename()))
 }
 
 /// Is the other end of `stream` this same user?
@@ -81,10 +141,13 @@ fn connect(path: &std::path::Path, timeout: Duration) -> Option<UnixStream> {
     Some(stream)
 }
 
-fn exchange(path: &std::path::Path, command: &str, timeout: Duration) -> Option<String> {
+fn exchange(path: &std::path::Path, session: &Session, command: &str, timeout: Duration) -> Option<String> {
     let mut stream = connect(path, timeout)?;
-    let mut line = command.replace(['\n', '\r'], " ");
-    line.push('\n');
+    let command = command.replace(['\n', '\r'], " ");
+    if command.len() >= MAX_LINE {
+        return None;
+    }
+    let line = format!("{} {command}\n", session.0);
     stream.write_all(line.as_bytes()).ok()?;
     let mut reply = Vec::new();
     let mut reader = BufReader::new((&stream).take(MAX_LINE as u64 * 8));
@@ -99,15 +162,13 @@ pub fn send(command: &str) -> bool {
 }
 
 pub fn send_timeout(command: &str, timeout: Duration) -> bool {
-    match socket_path() {
-        Ok(p) => exchange(&p, command, timeout).is_some(),
-        Err(_) => false,
-    }
+    query(command, timeout).is_some()
 }
 
 /// Send `command` and return the reply after "ok" (None if no tray app answers).
 pub fn query(command: &str, timeout: Duration) -> Option<String> {
-    exchange(&socket_path().ok()?, command, timeout)
+    let session = Session::current().ok()?;
+    exchange(&runtime_dir().ok()?.join(session.basename()), &session, command, timeout)
 }
 
 /// The Python Flatshot's tray socket (QLocalServer in the temp folder):
@@ -119,15 +180,17 @@ pub fn legacy_socket() -> PathBuf {
 pub struct Server {
     pub listener: UnixListener,
     _lock: File,
+    session: Session,
 }
 
 impl Server {
     /// Start serving, unless another tray app already does (Ok(None)).
     pub fn bind() -> io::Result<Option<Server>> {
-        Self::bind_in(&runtime_dir()?)
+        Self::bind_in(&runtime_dir()?, Session::current()?)
     }
 
-    fn bind_in(dir: &std::path::Path) -> io::Result<Option<Server>> {
+    fn bind_in(dir: &std::path::Path, session: Session) -> io::Result<Option<Server>> {
+        let basename = session.basename();
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -135,17 +198,17 @@ impl Server {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("tray.lock"))?;
+            .open(dir.join(format!("{basename}.lock")))?;
         if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
             return Ok(None); // another tray app has it
         }
-        let path = dir.join("ipc");
+        let path = dir.join(basename);
         // Ours from a crash (the lock says nobody else serves): replace it.
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Some(Server { listener, _lock: lock }))
+        Ok(Some(Server { listener, _lock: lock, session }))
     }
 
     /// Take every waiting connection and read its command. `status` is
@@ -153,14 +216,14 @@ impl Server {
     pub fn accept(&self, status: &dyn Fn() -> String) -> Vec<String> {
         let mut commands = Vec::new();
         while let Ok((stream, _)) = self.listener.accept() {
-            if let Some(cmd) = Self::serve(stream, status) {
+            if let Some(cmd) = self.serve(stream, status) {
                 commands.push(cmd);
             }
         }
         commands
     }
 
-    fn serve(mut stream: UnixStream, status: &dyn Fn() -> String) -> Option<String> {
+    fn serve(&self, mut stream: UnixStream, status: &dyn Fn() -> String) -> Option<String> {
         if !same_user(&stream) {
             return None;
         }
@@ -169,9 +232,10 @@ impl Server {
         stream.set_read_timeout(Some(Duration::from_millis(250))).ok()?;
         stream.set_write_timeout(Some(Duration::from_millis(250))).ok()?;
         let mut line = Vec::new();
-        let mut reader = BufReader::new((&stream).take(MAX_LINE as u64));
+        let mut reader = BufReader::new((&stream).take((MAX_LINE + self.session.0.len() + 1) as u64));
         reader.read_until(b'\n', &mut line).ok()?;
-        let cmd = String::from_utf8_lossy(&line).trim().to_string();
+        let line = std::str::from_utf8(&line).ok()?.strip_suffix('\n')?;
+        let cmd = self.session.command(line)?.trim().to_string();
         if cmd == "status" {
             let _ = stream.write_all(format!("ok {}\n", status()).as_bytes());
             return None;
@@ -185,15 +249,56 @@ impl Server {
 mod tests {
     use super::*;
 
+    fn route(vars: &[(&str, &str)]) -> io::Result<Session> {
+        Session::from_env(|key| vars.iter().find(|(name, _)| *name == key).map(|(_, value)| OsString::from(value)))
+    }
+
+    #[test]
+    fn routes_by_graphical_session() {
+        let first = route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-0")]).unwrap();
+        let mixed = [("XDG_SESSION_ID", "7"), ("XDG_RUNTIME_DIR", "/run/user/1000"), ("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":1")];
+        let with = |extra| route(&[mixed.as_slice(), extra].concat()).unwrap();
+        let line = format!("{} status", first.0);
+        for same in [with(&[]), with(&[("FLATSHOT_PLATFORM", "wayland")])] {
+            assert_eq!(first.basename(), same.basename());
+            assert_eq!(same.command(&line), Some("status"));
+        }
+        let x11 = with(&[("FLATSHOT_PLATFORM", "x11")]);
+        assert_eq!(x11.0, route(&[("XDG_SESSION_ID", "7"), ("DISPLAY", ":1")]).unwrap().0);
+        assert_ne!(x11.0, route(&[("XDG_SESSION_ID", "7"), ("DISPLAY", ":2")]).unwrap().0);
+        for other in [
+            x11,
+            route(&[("XDG_SESSION_ID", "8"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-0")]).unwrap(),
+            route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/run/user/1000/wayland-1")]).unwrap(),
+        ] {
+            assert_ne!(first.basename(), other.basename());
+            assert!(other.command(&line).is_none());
+        }
+    }
+
+    #[test]
+    fn requires_stable_identity_only_for_the_selected_backend() {
+        assert!(route(&[]).is_err());
+        assert!(route(&[("FLATSHOT_PLATFORM", "wayland"), ("DISPLAY", ":0")]).is_err());
+        assert!(route(&[("FLATSHOT_PLATFORM", "x11"), ("WAYLAND_DISPLAY", "/wayland-0")]).is_err());
+        assert!(route(&[("WAYLAND_DISPLAY", "relative")]).is_err());
+        assert!(route(&[("WAYLAND_SOCKET", "9"), ("WAYLAND_DISPLAY", "/wayland-0"), ("DISPLAY", ":0")]).is_err());
+        let forced = route(&[("FLATSHOT_PLATFORM", "x11"), ("WAYLAND_SOCKET", "9"), ("WAYLAND_DISPLAY", "relative"), ("DISPLAY", ":0")]).unwrap();
+        assert_eq!(forced.0, route(&[("DISPLAY", ":0")]).unwrap().0);
+    }
+
     #[test]
     fn round_trip() {
         let tmp = std::env::temp_dir().join(format!("flatshot-ipc-test-{}", crate::util::random_hex(4)));
         fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
-        let server = Server::bind_in(&tmp).unwrap().expect("first server");
-        assert!(Server::bind_in(&tmp).unwrap().is_none(), "a second one must not serve");
-        let path = tmp.join("ipc");
+        let session = || route(&[("XDG_SESSION_ID", "7"), ("WAYLAND_DISPLAY", "/wayland-0")]).unwrap();
+        let server = Server::bind_in(&tmp, session()).unwrap().expect("first server");
+        assert!(Server::bind_in(&tmp, session()).unwrap().is_none(), "a second one must not serve");
+        let other = route(&[("XDG_SESSION_ID", "8"), ("WAYLAND_DISPLAY", "/wayland-1")]).unwrap();
+        let _other_server = Server::bind_in(&tmp, other).unwrap().expect("a different session can bind");
+        let path = tmp.join(session().basename());
         let t = std::thread::spawn(move || {
-            (exchange(&path, "screens 0 pin", Duration::from_millis(1500)).is_some(), exchange(&path, "status", Duration::from_secs(2)))
+            (exchange(&path, &session(), "screens 0 pin", Duration::from_millis(1500)).is_some(), exchange(&path, &session(), "status", Duration::from_secs(2)))
         });
         let mut got = Vec::new();
         let start = std::time::Instant::now();

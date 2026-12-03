@@ -183,14 +183,9 @@ pub struct X11 {
     held: Option<xproto::Window>,
 }
 
-/// Is this an X11 session (no Wayland compositor to use)?
+/// Does Flatshot use X11 for this invocation?
 pub fn chosen() -> bool {
-    match std::env::var("FLATSHOT_PLATFORM").as_deref() {
-        Ok("x11") => return true,
-        Ok("wayland") => return false,
-        _ => {}
-    }
-    std::env::var_os("WAYLAND_DISPLAY").is_none_or(|d| d.is_empty()) && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty())
+    matches!(crate::platform::DisplayEndpoint::select(&|key| std::env::var_os(key)), crate::platform::DisplayEndpoint::X11(_))
 }
 
 /// What `flatshot --diagnose` says of the X server.

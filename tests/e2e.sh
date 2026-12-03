@@ -517,10 +517,9 @@ $BIN -r 100x50+0+0 > "$work/forwarded.log" 2>&1; echo "forwarded \$?" >> "$work/
 sleep 2.5
 # Restart: the tray app starts again in its own place (the same process,
 # a fresh program), serving the same socket.
-ipc() { python3 -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); s.sendall((sys.argv[2] + "\\n").encode()); print(s.makefile().readline().strip())' "$XDG_RUNTIME_DIR/flatshot-rs/ipc" "\$1"; }
-ipc restart > /dev/null
+$EX/tray_query restart > /dev/null
 sleep 2
-ipc status | grep -q '"pid"' && echo "restarted: \$(grep -c 'tray app ready' "$work/tray.log")" >> "$work/tray-test.log"
+$EX/tray_query status | grep -q '"pid"' && echo "restarted: \$(grep -c 'tray app ready' "$work/tray.log")" >> "$work/tray-test.log"
 $BIN --quit; echo "quit \$?" >> "$work/tray-test.log"
 sleep 1
 pgrep -f -- "$BIN --tray" > /dev/null && echo "still running" >> "$work/tray-test.log" || echo "gone" >> "$work/tray-test.log"
