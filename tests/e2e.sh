@@ -24,7 +24,7 @@ cat > "$XDG_CONFIG_HOME/flatshot-rs/config.json" <<JSON
 {"save_dir": "$shots", "notify": true, "clipboard": "image", "scan_codes": true,
  "record_dir": "$work/videos", "record_countdown": 0, "portal_shortcuts": true}
 JSON
-printf 'output HEADLESS-1 resolution 1600x1000 scale 1\nseat seat0 fallback true\n' > "$work/sway.conf"
+printf 'output HEADLESS-1 resolution 1600x1000 scale 1\nseat seat0 fallback true\nfor_window [title="^Confirm Flatshot RS tray action$"] fullscreen enable, border none\n' > "$work/sway.conf"
 
 failures=0
 fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
@@ -502,6 +502,22 @@ FAKE_KDE_PRESS="screen@1500,monitor@6500" FAKE_KDE_MENU="Capture last region@250
 sleep 0.4
 $BIN --tray -v > "$work/tray.log" 2>&1 &
 sleep 3.5
+# Wait for the simulated panel click and Flatshot's own confirmation window.
+for _ in \$(seq 100); do
+    grep -q 'tray: clicked Capture last region: true' "$work/kde.log" && grep -q 'painted' "$work/tray.log" && break
+    sleep 0.1
+done
+if grep -q 'tray: clicked Capture last region: true' "$work/kde.log" && grep -q 'painted' "$work/tray.log" && ! grep -q 'rect capture: saved' "$work/tray.log"; then
+    # Fullscreen is 1600x1000. The two 30px rows are centered, not stretched.
+    $EX/inject click 800 515
+    for _ in \$(seq 50); do
+        if grep -q 'rect capture: saved' "$work/tray.log"; then
+            echo 'confirmed panel capture' >> "$work/tray-test.log"
+            break
+        fi
+        sleep 0.1
+    done
+fi
 # Forged shortcut presses, sent straight to the tray app (a flood of them)
 # and to everyone: none may count, and the tray app must keep answering.
 names() { dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.\$@; }
@@ -540,6 +556,7 @@ if grep -q "forged to :" "$work/tray-test.log" && ! grep -q "shortcut region pre
 else
     fail "forged shortcut signals: $(grep forged "$work/tray-test.log"), $(grep -c "shortcut region pressed" "$work/tray.log") heard"
 fi
+grep -q 'confirmed panel capture' "$work/tray-test.log" && pass "panel capture requires confirmation" || fail "panel confirmation did not gate capture"
 grep -q "command: rect:100x50+0+0" "$work/tray.log" && pass "command forwarded" || fail "command not forwarded"
 [ $((after - before)) -ge 3 ] && pass "tray captures saved ($((after - before)))" || fail "tray saved $((after - before)) captures"
 grep -q 'actions=\["default", "Open"' "$work/notify.log" && pass "notification with buttons" || fail "no notification buttons"

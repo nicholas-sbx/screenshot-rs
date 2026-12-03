@@ -160,6 +160,8 @@ pub struct Wayland {
     pub keyboard_on: Option<ObjectId>,
     /// fingers down: (surface, where)
     pub touches: HashMap<i32, (ObjectId, (f64, f64))>,
+    /// The finger that supplied the press; never promote a different finger on release.
+    pub primary_touch: Option<i32>,
     pub text_focus: Option<ObjectId>,
     pub text_enabled: bool,
     pub pending_text: String,
@@ -203,6 +205,7 @@ impl Wayland {
             pointer_on: None,
             keyboard_on: None,
             touches: HashMap::new(),
+            primary_touch: None,
             text_focus: None,
             text_enabled: false,
             pending_text: String::new(),

@@ -60,6 +60,8 @@ pub struct Menu {
     entries: Vec<Entry>,
     hovered: Option<usize>,
     width: f32,
+    /// A toplevel can be tiled or resized; popups keep their natural size.
+    window_size: Option<(u32, u32)>,
     /// device pixels per logical one
     pub scale: f32,
     dirty: bool,
@@ -75,7 +77,7 @@ impl Menu {
             })
             .fold(0.0f32, f32::max);
         let width = (widest + 2.0 * PAD + 28.0).ceil().max(160.0);
-        Menu { entries, hovered: None, width, scale: 1.0, dirty: true }
+        Menu { entries, hovered: None, width, window_size: None, scale: 1.0, dirty: true }
     }
 
     /// Its size, logical pixels.
@@ -85,7 +87,7 @@ impl Menu {
     }
 
     pub fn device_size(&self) -> (u32, u32) {
-        let (w, h) = self.size();
+        let (w, h) = self.window_size.unwrap_or_else(|| self.size());
         ((w as f32 * self.scale).round() as u32, (h as f32 * self.scale).round() as u32)
     }
 
@@ -96,14 +98,30 @@ impl Menu {
         }
     }
 
+    /// Commit a buffer of the configured window size, not a menu-sized
+    /// buffer stretched by the compositor. Paint and input share panel().
+    pub fn set_window_size(&mut self, size: (u32, u32)) {
+        if self.window_size != Some(size) {
+            self.window_size = Some(size);
+            self.dirty = true;
+        }
+    }
+
+    fn panel(&self) -> Rect {
+        let (w, h) = self.size();
+        let (ww, wh) = self.window_size.unwrap_or((w, h));
+        Rect::new((ww.saturating_sub(w) / 2) as f32, (wh.saturating_sub(h) / 2) as f32, w as f32, h as f32)
+    }
+
     /// Each entry's place.
     fn rows(&self) -> Vec<Rect> {
-        let mut y = PAD;
+        let panel = self.panel();
+        let mut y = panel.y + PAD;
         self.entries
             .iter()
             .map(|e| {
                 let h = if e.is_separator() { SEP } else { ROW };
-                let r = Rect::new(PAD, y, self.width - 2.0 * PAD, h);
+                let r = Rect::new(panel.x + PAD, y, panel.w - 2.0 * PAD, h);
                 y += h;
                 r
             })
@@ -171,8 +189,10 @@ impl Menu {
         target.data_mut().fill(0); // (see-through corners)
         let mut p = Painter::for_region(target.pixmap_mut(), self.scale, origin);
         let c = theme::c();
-        let (w, h) = self.size();
-        let panel = Rect::new(0.0, 0.0, w as f32, h as f32);
+        if let Some((w, h)) = self.window_size {
+            p.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), c.ink);
+        }
+        let panel = self.panel();
         p.draw_rounded_rect(panel.adjusted(0.5, 0.5, -0.5, -0.5), RADIUS, Some(c.base), Some(Pen::new(c.line, 1.0)));
         for (i, (e, r)) in self.entries.iter().zip(self.rows()).enumerate() {
             if e.is_separator() {

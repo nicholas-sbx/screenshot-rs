@@ -74,15 +74,90 @@ pub struct TrayState {
     keys: HashMap<String, String>,
     /// the icon in an X11 panel's tray (XEmbed), without a D-Bus tray
     embedded: Option<Embedded>,
+    menu: Option<Menu>,
+    /// D-Bus requests need a separate gesture in our own window.
+    confirmation: bool,
+    pressed_choice: Option<(ClickSource, &'static str)>,
+    /// Size and scale of the last committed confirmation frame.
+    presented: Option<SurfaceLayout>,
     /// the icon's look (the tray_icon setting)
     icon_style: String,
+}
+
+type SurfaceLayout = ((u32, u32), f32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClickSource {
+    Pointer,
+    Touch,
+}
+
+impl TrayState {
+    fn menu_choice(&mut self, ev: Input, source: ClickSource, layout: Option<SurfaceLayout>) -> Choice {
+        let Some(menu) = self.menu.as_mut() else { return Choice::None };
+        if self.confirmation && (self.presented.is_none() || self.presented != layout) {
+            // Configure and input can arrive before a buffer of the new
+            // size is committed. Only dismissal is unambiguous then.
+            self.pressed_choice = None;
+            menu.leave();
+            return match ev {
+                Input::Key(k) if k.key == crate::keyseq::key::ESCAPE => Choice::Close,
+                _ => Choice::None,
+            };
+        }
+        let p = |at: (f64, f64)| Point::new(at.0 as f32, at.1 as f32);
+        let choice = match ev {
+            Input::Enter(at) | Input::Motion(at, _) => {
+                menu.motion(p(at));
+                Choice::None
+            }
+            Input::Leave => {
+                self.pressed_choice = None;
+                menu.leave();
+                Choice::None
+            }
+            Input::Button(0x110, true, at) if self.confirmation => {
+                self.pressed_choice = match menu.release(p(at)) {
+                    Choice::Chosen(key) => Some((source, key)),
+                    _ => None,
+                };
+                Choice::None
+            }
+            Input::Button(0x110, false, at) if self.confirmation => match menu.release(p(at)) {
+                Choice::Chosen(key) if self.pressed_choice.take() == Some((source, key)) => Choice::Chosen(key),
+                _ => {
+                    self.pressed_choice = None;
+                    Choice::None
+                }
+            },
+            Input::Button(..) if self.confirmation => Choice::None,
+            Input::Key(k) if self.confirmation && k.repeat => Choice::None,
+            Input::Button(_, true, at) => menu.press(p(at)),
+            Input::Button(_, false, at) => menu.release(p(at)),
+            Input::Key(k) => menu.key(&k),
+            _ => Choice::None,
+        };
+        if self.confirmation
+            && let Choice::Chosen(key) = choice
+        {
+            if key == "cancel" {
+                return Choice::Close;
+            }
+            // A compositor may give us less than our minimum size. Never
+            // approve an action whose label or Cancel row could be clipped.
+            let (w, h) = menu.size();
+            if !layout.is_some_and(|((ww, wh), _)| ww >= w && wh >= h) {
+                return Choice::None;
+            }
+        }
+        choice
+    }
 }
 
 /// The tray icon embedded in an X11 panel, and its menu (ours: the panel
 /// draws neither).
 #[derive(Default)]
 struct Embedded {
-    menu: Option<Menu>,
     recording: bool,
     style: String,
     /// as last drawn: its size (device pixels) and whether recording
@@ -374,25 +449,60 @@ impl App {
                 self.tray.keys = keys;
                 self.refresh_tray_menu();
             }
-            Event::Tray(TrayEvent::Activate) if self.is_recording() => self.stop_recording(),
-            Event::Tray(TrayEvent::Activate) => self.capture_later(Job::new(Mode::Region), MENU_DELAY),
-            Event::Tray(TrayEvent::SecondaryActivate) => self.capture_later(Job::new(Mode::Screens), MENU_DELAY),
-            Event::Tray(TrayEvent::Menu(key)) => match key.as_str() {
-                "region-delayed" => self.capture_later(Job::new(Mode::Region), Duration::from_secs(3)),
-                "window-delayed" => self.capture_later(Job::new(Mode::Window), Duration::from_secs(3)),
-                "annotate" => self.choose_image(),
-                "annotate-clipboard" => self.annotate_clipboard(None),
-                "folder" => {
-                    let folder = crate::template::base_folder(&config::load().save_dir);
-                    let _ = std::fs::create_dir_all(&folder);
-                    crate::deliver::open_file(&folder);
-                }
-                "settings" => self.show_settings(),
-                "recent" => self.show_recent(),
-                "restart" => self.restart(),
-                "quit" => self.quit(),
-                action => self.shortcut(action, MENU_DELAY, Instant::now()),
-            },
+            Event::Tray(event) => self.confirm_panel_request(event),
+        }
+    }
+
+    /// A bus method carries a request, but cannot attest to a physical click.
+    /// Keep one immutable prompt until dismissed, even if another request arrives.
+    fn confirm_panel_request(&mut self, event: TrayEvent) {
+        if self.tray.menu.is_some() {
+            return;
+        }
+        let key = match event {
+            TrayEvent::Activate if self.is_recording() => "record",
+            TrayEvent::Activate => "region",
+            TrayEvent::SecondaryActivate => "screen",
+            TrayEvent::Menu(ref key) => key,
+        };
+        let Some(&key) = MENU_KEYS.iter().find(|k| **k == key) else { return };
+        let Some(item) = menu_items(&self.tray.keys, self.is_recording()).into_iter().find(|i| i.key == key) else { return };
+        let key = match key {
+            "record" if self.is_recording() => "stop-recording",
+            "record" => "start-recording",
+            k => k,
+        };
+        let menu = Menu::new(vec![Entry::new("cancel", "Cancel", "Esc"), Entry::new(key, &item.label, "")]);
+        let size = menu.size();
+        match self.dpy.add_window(Owner::Menu(TRAY_MENU), "Confirm Flatshot RS tray action", size, true) {
+            Ok(()) => {
+                self.tray.menu = Some(menu);
+                self.tray.confirmation = true;
+                self.dpy.set_min_size(Owner::Menu(TRAY_MENU), size);
+            }
+            Err(e) => crate::warn!("could not confirm tray action: {e}"),
+        }
+    }
+
+    fn tray_action(&mut self, key: &str) {
+        match key {
+            "stop-recording" => self.stop_recording(),
+            "start-recording" if self.is_recording() => {}
+            "start-recording" => self.record(MENU_DELAY),
+            "region-delayed" => self.capture_later(Job::new(Mode::Region), Duration::from_secs(3)),
+            "window-delayed" => self.capture_later(Job::new(Mode::Window), Duration::from_secs(3)),
+            "annotate" => self.choose_image(),
+            "annotate-clipboard" => self.annotate_clipboard(None),
+            "folder" => {
+                let folder = crate::template::base_folder(&config::load().save_dir);
+                let _ = std::fs::create_dir_all(&folder);
+                crate::deliver::open_file(&folder);
+            }
+            "settings" => self.show_settings(),
+            "recent" => self.show_recent(),
+            "restart" => self.restart(),
+            "quit" => self.quit(),
+            action => self.shortcut(action, MENU_DELAY, Instant::now()),
         }
     }
 
@@ -435,15 +545,21 @@ impl App {
     /// right button opens the menu.
     pub(super) fn tray_icon_input(&mut self, ev: Input) {
         match ev {
-            Input::Button(0x110, true, _) => self.tray_event(Event::Tray(TrayEvent::Activate)),
-            Input::Button(0x112, true, _) => self.tray_event(Event::Tray(TrayEvent::SecondaryActivate)),
+            Input::Button(0x110, true, _) => {
+                if self.is_recording() {
+                    self.stop_recording()
+                } else {
+                    self.tray_action("region")
+                }
+            }
+            Input::Button(0x112, true, _) => self.tray_action("screen"),
             Input::Button(0x111, true, at) => self.open_tray_menu(at),
             _ => {}
         }
     }
 
     fn open_tray_menu(&mut self, at: (f64, f64)) {
-        self.dpy.remove(Owner::Menu(TRAY_MENU));
+        self.close_tray_menu();
         let items = menu_items(&self.tray.keys, self.is_recording());
         let entries = items
             .iter()
@@ -460,46 +576,38 @@ impl App {
         let anchor = IRect::new(at.0.round() as i32, at.1.round() as i32, 1, 1);
         match self.dpy.add_popup(Owner::Menu(TRAY_MENU), Owner::TrayIcon, anchor, menu.size()) {
             Ok(()) => {
-                if let Some(e) = &mut self.tray.embedded {
-                    e.menu = Some(menu);
-                }
+                self.tray.menu = Some(menu);
             }
             Err(e) => crate::warn!("no menu: {e}"),
         }
     }
 
     pub(super) fn tray_menu_input(&mut self, ev: Input) {
-        let Some(menu) = self.tray.embedded.as_mut().and_then(|e| e.menu.as_mut()) else { return };
-        let p = |at: (f64, f64)| Point::new(at.0 as f32, at.1 as f32);
-        let choice = match ev {
-            Input::Enter(at) | Input::Motion(at, _) => {
-                menu.motion(p(at));
-                Choice::None
-            }
-            Input::Leave => {
-                menu.leave();
-                Choice::None
-            }
-            Input::Button(_, true, at) => menu.press(p(at)),
-            Input::Button(_, false, at) => menu.release(p(at)),
-            Input::Key(k) => menu.key(&k),
-            _ => Choice::None,
-        };
-        match choice {
+        self.tray_menu_input_from(ev, ClickSource::Pointer);
+    }
+
+    pub(super) fn tray_menu_touch_input(&mut self, ev: Input) {
+        self.tray_menu_input_from(ev, ClickSource::Touch);
+    }
+
+    fn tray_menu_input_from(&mut self, ev: Input, source: ClickSource) {
+        let layout = self.dpy.surface(Owner::Menu(TRAY_MENU));
+        match self.tray.menu_choice(ev, source, layout) {
             Choice::None => {}
             Choice::Close => self.close_tray_menu(),
             Choice::Chosen(key) => {
                 self.close_tray_menu();
-                self.tray_event(Event::Tray(TrayEvent::Menu(key.to_string())));
+                self.tray_action(key);
             }
         }
     }
 
     pub(super) fn close_tray_menu(&mut self) {
         self.dpy.remove(Owner::Menu(TRAY_MENU));
-        if let Some(e) = &mut self.tray.embedded {
-            e.menu = None;
-        }
+        self.tray.menu = None;
+        self.tray.confirmation = false;
+        self.tray.presented = None;
+        self.tray.pressed_choice = None;
     }
 
     /// Show the tray icon in `style` (the setting), or again in the one it
@@ -524,15 +632,21 @@ impl App {
 
     /// Draw the embedded tray icon and its menu, if they changed.
     pub(super) fn redraw_tray_icon(&mut self) {
-        let Some(e) = &mut self.tray.embedded else { return };
-        if let Some((logical, scale)) = self.dpy.surface(Owner::TrayIcon) {
+        if let (Some(e), Some((logical, scale))) = (&mut self.tray.embedded, self.dpy.surface(Owner::TrayIcon)) {
             let size = ((logical.0 as f32 * scale).round() as u32, (logical.1 as f32 * scale).round() as u32);
             self.dpy.redraw(Owner::TrayIcon, 0, &mut IconPaint { e, size });
         }
-        let Some(e) = &mut self.tray.embedded else { return };
-        if let (Some(menu), Some((_, scale))) = (e.menu.as_mut(), self.dpy.surface(Owner::Menu(TRAY_MENU))) {
+        if let (Some(menu), Some(layout @ (logical, scale))) = (self.tray.menu.as_mut(), self.dpy.surface(Owner::Menu(TRAY_MENU))) {
+            if self.tray.confirmation && self.tray.presented != Some(layout) {
+                self.tray.presented = None;
+                self.tray.pressed_choice = None;
+                menu.leave();
+                menu.set_window_size(logical);
+            }
             menu.set_scale(scale);
-            self.dpy.redraw(Owner::Menu(TRAY_MENU), 0, &mut super::pins::MenuPaint(menu));
+            if self.dpy.redraw(Owner::Menu(TRAY_MENU), 0, &mut super::pins::MenuPaint(menu)) && self.tray.confirmation {
+                self.tray.presented = Some(layout);
+            }
         }
     }
 
@@ -746,4 +860,86 @@ fn restart() {
     let Ok(exe) = exe else { return crate::warn!("could not start again: where is this program?") };
     let e = std::process::Command::new(&exe).args(&args).exec();
     crate::warn!("could not start again: {e}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(size: Option<(u32, u32)>, scale: f32) -> (TrayState, Option<SurfaceLayout>) {
+        let mut menu = Menu::new(vec![Entry::new("cancel", "Cancel", ""), Entry::new("screen", "Capture all screens", "")]);
+        let size = size.unwrap_or_else(|| menu.size());
+        menu.set_window_size(size);
+        menu.set_scale(scale);
+        let layout = Some((size, scale));
+        (TrayState { menu: Some(menu), confirmation: true, presented: layout, ..Default::default() }, layout)
+    }
+
+    #[test]
+    fn confirmation_requires_a_complete_click_on_the_same_action() {
+        let (mut tray, layout) = prompt(None, 1.0);
+        let mut button = |down, at| tray.menu_choice(Input::Button(0x110, down, at), ClickSource::Pointer, layout);
+        let action = (20.0, 50.0);
+        let cancel = (20.0, 20.0);
+        assert_eq!(button(false, action), Choice::None);
+        assert_eq!(button(true, cancel), Choice::None);
+        assert_eq!(button(false, action), Choice::None);
+        assert_eq!(button(true, action), Choice::None);
+        assert_eq!(button(false, action), Choice::Chosen("screen"));
+    }
+
+    #[test]
+    fn centered_window_rows_match_the_painted_controls_at_fractional_scale() {
+        let (mut tray, layout) = prompt(Some((600, 350)), 1.25);
+        let menu = tray.menu.as_mut().unwrap();
+        let (w, h) = menu.device_size();
+        assert_eq!((w, h), (750, 438));
+        let (ww, _) = menu.size();
+        // Sample the left padding of the highlighted row, away from text.
+        let x = ((600 - ww) / 2 + 10) as f32;
+        menu.motion(Point::new(x, 160.0));
+        let mut frame = Image::filled(w, h, 0).unwrap();
+        let rect = frame.rect();
+        menu.paint(&mut frame.canvas(), (0, 0), rect);
+        let pixel = |x: f32, y: f32| frame.pixel((x * 1.25).round() as u32, (y * 1.25).round() as u32);
+        let panel_background = pixel(x - 8.0, 160.0);
+        assert_ne!(pixel(x, 160.0), panel_background);
+        assert_eq!(pixel(x, 190.0), panel_background);
+        let mut click = |at| {
+            assert_eq!(tray.menu_choice(Input::Button(0x110, true, at), ClickSource::Pointer, layout), Choice::None);
+            tray.menu_choice(Input::Button(0x110, false, at), ClickSource::Pointer, layout)
+        };
+        assert_eq!(click((x as f64, 160.0)), Choice::Close);
+        assert_eq!(click((x as f64, 190.0)), Choice::Chosen("screen"));
+        assert_eq!(click((300.0, 300.0)), Choice::None);
+    }
+
+    #[test]
+    fn resize_and_clipped_labels_cannot_complete_an_approval() {
+        let (mut tray, old) = prompt(None, 1.0);
+        let at = (20.0, 50.0);
+        assert_eq!(tray.menu_choice(Input::Button(0x110, true, at), ClickSource::Pointer, old), Choice::None);
+        let resized = Some(((800, 500), 1.0));
+        assert_eq!(tray.menu_choice(Input::Button(0x110, false, at), ClickSource::Pointer, resized), Choice::None);
+        assert!(tray.pressed_choice.is_none());
+        let (mut tray, clipped) = prompt(Some((50, 70)), 1.0);
+        assert_eq!(tray.menu_choice(Input::Button(0x110, true, at), ClickSource::Pointer, clipped), Choice::None);
+        assert_eq!(tray.menu_choice(Input::Button(0x110, false, at), ClickSource::Pointer, clipped), Choice::None);
+    }
+
+    #[test]
+    fn cancelled_taps_and_unrelated_releases_do_not_choose() {
+        use super::super::TouchPhase;
+        let (mut tray, layout) = prompt(None, 1.0);
+        let at = (20.0, 50.0);
+        let mut touch = |phase: TouchPhase| tray.menu_choice(phase.menu_input(at), ClickSource::Touch, layout);
+        assert_eq!(touch(TouchPhase::Down), Choice::None);
+        assert_eq!(touch(TouchPhase::Cancel), Choice::None);
+        assert_eq!(touch(TouchPhase::Up), Choice::None);
+        assert_eq!(touch(TouchPhase::Down), Choice::None);
+        assert_eq!(tray.menu_choice(Input::Button(0x110, false, at), ClickSource::Pointer, layout), Choice::None);
+        assert_eq!(tray.menu_choice(TouchPhase::Up.menu_input(at), ClickSource::Touch, layout), Choice::None);
+        assert_eq!(tray.menu_choice(TouchPhase::Down.menu_input(at), ClickSource::Touch, layout), Choice::None);
+        assert_eq!(tray.menu_choice(TouchPhase::Up.menu_input(at), ClickSource::Touch, layout), Choice::Chosen("screen"));
+    }
 }
