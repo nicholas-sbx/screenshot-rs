@@ -95,6 +95,23 @@ $EX/inject move 300 300 sleep 200 key Escape
 finish $pid
 [ $code = 1 ] && pass "escape cancels" || fail "escape: exit $code"
 
+# A change during selection invalidates the old picture. Drive the normal
+# CLI, then ensure a fresh capture on the new layout works.
+sway_socket=$(find "$XDG_RUNTIME_DIR" -name 'sway-ipc.*.sock' -print -quit)
+$BIN -v --no-copy -o "$work/stale-layout.png" > "$work/stale-layout.log" 2>&1 &
+pid=$!
+up "$work/stale-layout.log" || true
+swaymsg -s "$sway_socket" output HEADLESS-1 mode 1280x720 >/dev/null
+finish $pid 5
+if [ "$code" = 2 ] && [ ! -e "$work/stale-layout.png" ] && grep -qi 'display layout changed' "$work/stale-layout.log"; then
+    pass "output change cancels the pending selection without a file"
+else
+    fail "stale selection: exit $code"; cat "$work/stale-layout.log"
+fi
+$BIN --monitor --no-copy -o "$work/current-layout.png" || fail "new monitor selection"
+expect_size "fresh single-monitor capture" "$work/current-layout.png" "1280 720"
+swaymsg -s "$sway_socket" output HEADLESS-1 mode 1600x1000 >/dev/null
+
 # 3. A pin: on top of the windows where the region was, dragged by the
 # pointer, closed with Esc (the one-off run ends with its last pin).
 $BIN --pin -v > "$work/pin.log" 2>&1 &
@@ -588,11 +605,28 @@ $EX/inject move 400 300 drag 300 200 900 600 sleep 400 key Return sleep 1500 mov
 cp "$work/cast-portal.log" "$work/cast-cancelled.log"
 $BIN --quit
 sleep 1
+# A second, one-shot recording. Change the output only when the picker is open.
+FLATSHOT_RECORDER=portal $BIN --record -v > "$work/cast-layout.log" 2>&1 &
+recpid=\$!
+for _ in \$(seq 150); do grep -qE "first frame|painted" "$work/cast-layout.log" && break; sleep 0.1; done
+$EX/inject move 400 300 drag 300 200 900 600 sleep 400 key Return
+for _ in \$(seq 50); do [ "\$(grep -c 'which screen to share?' "$work/cast-portal.log")" -ge 2 ] && break; sleep 0.1; done
+swaymsg -s "$sway_socket" output HEADLESS-1 mode 1280x720 >/dev/null
+for _ in \$(seq 50); do kill -0 "\$recpid" 2>/dev/null || break; sleep 0.1; done
+kill "\$recpid" 2>/dev/null || true
+wait "\$recpid"; echo \$? > "$work/cast-layout.code"
+swaymsg -s "$sway_socket" output HEADLESS-1 mode 1600x1000 >/dev/null
 kill %1 2>/dev/null
 SH
     chmod +x "$work/cast.sh"
     dbus-run-session -- "$work/cast.sh" 2>/dev/null || true
     countdown 0
+    if [ "$(grep -c 'which screen to share?' "$work/cast-portal.log")" -ge 2 ] &&
+        [ "$(cat "$work/cast-layout.code" 2>/dev/null)" = 2 ] && grep -qi 'display layout changed' "$work/cast-layout.log"; then
+        pass "display change during portal selection cancels recording"
+    else
+        fail "portal selection with changed layout"; cat "$work/cast-layout.log" "$work/cast-portal.log"
+    fi
     grep -q "portal: which screen to share?" "$work/cast-cancelled.log" && pass "the screen is asked for as the countdown begins" \
         || fail "the screen wasn't asked for: $(cat "$work/cast-portal.log")"
     grep -q "portal: closed .*/request/" "$work/cast-cancelled.log" && pass "cancelling the countdown closes the portal's dialog" \

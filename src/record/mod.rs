@@ -715,7 +715,11 @@ pub fn launch(how: Method, target: &Target, opts: &Options, path: &Path, cast: O
             // monitor), at the size it really is (measured, else that part
             // at the monitor's scale).
             let cast = cast.filter(|_| how == Method::Portal);
-            let shown = cast.and_then(|c| c.stream_rect).unwrap_or_else(|| target.shown_area());
+            let shown = if how == Method::TestGst {
+                target.shown_area()
+            } else {
+                cast.and_then(|c| c.stream_rect).ok_or("The shared screen has not been identified.")?
+            };
             let (frame, crop) = target.crop_in(shown, cast.and_then(|c| c.frame_size));
             if crop.w < 2 || crop.h < 2 {
                 return Err("The area isn't in the shared screen.".into());
@@ -730,7 +734,7 @@ pub fn launch(how: Method, target: &Target, opts: &Options, path: &Path, cast: O
             let (source, stream) = match cast {
                 Some(c) => {
                     let fd = c.pipewire_fd()?;
-                    (strings(&["pipewiresrc", &format!("fd={STREAM_FD}"), &format!("path={}", c.node), "do-timestamp=true", "keepalive-time=1000"]), Some(fd))
+                    (strings(&["pipewiresrc", &format!("fd={STREAM_FD}"), &c.pipewire_target, "do-timestamp=true", "keepalive-time=1000"]), Some(fd))
                 }
                 None if how == Method::TestGst => (
                     strings(&[

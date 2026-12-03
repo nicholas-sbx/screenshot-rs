@@ -300,6 +300,9 @@ impl App {
             _ => return,
         };
         let Some(mut p) = self.pending.take() else { return };
+        if !crate::platform::same_layout(&p.monitors, &self.dpy.monitors()) {
+            return self.fail("The display layout changed. Select the area again.");
+        }
         match result {
             Ok(grabbed) => self.captured(p, grabbed),
             Err(e) => {
@@ -418,20 +421,22 @@ impl App {
             return self.ended(code);
         }
         let virt = t.screens.iter().fold(IRect::default(), |acc, (m, _)| acc.united(&m.rect));
+        if t.mode == Mode::Monitor {
+            let at = desktop.cursor.map(|c| IPoint::new(c.x.floor() as i32, c.y.floor() as i32));
+            let Some(index) = pointer_monitor(at, t.screens.iter().map(|(m, _)| m.rect)) else {
+                return self.fail("Could not locate the pointer's monitor. Select a region to capture instead.");
+            };
+            let (mon, image) = t.screens.into_iter().nth(index).expect("index from these screens");
+            shot.mode = "monitor".into();
+            shot.monitor = mon.name;
+            let code = self.deliver_image(image, shot, Some(mon.rect), false, t.job.pin, None);
+            crate::mem::trim();
+            return self.ended(code);
+        }
         let area = match t.mode {
             Mode::Rect(r) => {
                 shot.mode = "region".into();
                 r
-            }
-            Mode::Monitor => {
-                let at = desktop.cursor.map(|c| IPoint::new(c.x.floor() as i32, c.y.floor() as i32));
-                let Some(index) = pointer_monitor(at, t.screens.iter().map(|(m, _)| m.rect)) else {
-                    return self.fail("Could not locate the pointer's monitor. Select a region to capture instead.");
-                };
-                let mon = &t.screens[index];
-                shot.mode = "monitor".into();
-                shot.monitor = mon.0.name.clone();
-                mon.0.rect
             }
             Mode::Window => match &desktop.active {
                 Some(w) => {

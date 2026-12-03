@@ -15,6 +15,7 @@ use crate::image::Image;
 
 /// Take `plan`'s monitors. Blocks: run it off the event loop.
 pub fn grab(plan: &Plan) -> Result<Vec<Grabbed>, String> {
+    plan.require_separate_regions()?; // reads the flattened root window, not individual output buffers
     let (conn, screen) = x11rb::connect(None).map_err(|e| format!("can't reach the X server: {e}"))?;
     check_format(&conn, screen)?;
     let root = conn.setup().roots[screen].root;
