@@ -3,9 +3,11 @@
 //! over 256 MiB of pixels is decoded. AVIF, JPEG XL and lossy WebP go
 //! through their reference tools when those are installed.
 
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::image::{Image, MAX_SIDE};
@@ -56,15 +58,21 @@ pub fn sniff(head: &[u8]) -> Option<Kind> {
 
 /// Open a picture file (any of the kinds above).
 pub fn decode_file(path: &Path) -> Result<Image, String> {
+    decode_file_cancellable(path, &AtomicBool::new(false))
+}
+
+pub(crate) fn decode_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Image, String> {
+    check_cancel(cancel)?;
     let bytes = crate::util::read_limited(path, MAX_FILE).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    check_cancel(cancel)?;
     match sniff(&bytes) {
         Some(Kind::Png) => decode_png(&bytes),
         Some(Kind::Jpeg) => decode_jpeg(&bytes),
         Some(Kind::Webp) => decode_webp(&bytes),
         Some(Kind::Gif) => decode_gif(&bytes),
         Some(Kind::Bmp) => decode_bmp(&bytes),
-        Some(Kind::Avif) => decode_with_tool(bytes, "avifdec", "avif", &["-j", "2"]),
-        Some(Kind::Jxl) => decode_with_tool(bytes, "djxl", "jxl", &["--num_threads=2"]),
+        Some(Kind::Avif) => decode_with_tool(bytes, "avifdec", "avif", &["-j", "2"], cancel),
+        Some(Kind::Jxl) => decode_with_tool(bytes, "djxl", "jxl", &["--num_threads=2"], cancel),
         None => Err(format!("{} is not a picture Flatshot RS can open", path.display())),
     }
 }
@@ -225,41 +233,101 @@ pub fn decode_bmp(bytes: &[u8]) -> Result<Image, String> {
 }
 
 /// Convert only the snapshot whose size and signature decode_file checked.
-fn decode_with_tool(bytes: Vec<u8>, tool: &str, ext: &str, args: &[&str]) -> Result<Image, String> {
+fn decode_with_tool(bytes: Vec<u8>, tool: &str, ext: &str, args: &[&str], cancel: &AtomicBool) -> Result<Image, String> {
     let mut cmd = crate::util::command(tool).ok_or_else(|| format!("opening {ext} needs {tool}"))?;
     cmd.args(args);
     let dir = crate::ipc::runtime_dir().map_err(|e| e.to_string())?;
-    convert_snapshot(bytes, &mut cmd, ext, &dir).map_err(|e| format!("{tool}: {e}"))
+    convert_snapshot(bytes, &mut cmd, ext, &dir, cancel).map_err(|e| format!("{tool}: {e}"))
 }
 
-struct ConversionDir(PathBuf);
+// The runtime directory is private to the user, but multiple Flatshots may
+// be running. Publish a locked directory before writing any private bytes.
+// The parent lock closes the gap between mkdir and locking the new inode.
+const JOB_PREFIX: &str = "decoder-job-";
 
-impl Drop for ConversionDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+struct ConversionDir {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl ConversionDir {
+    fn create(parent: &Path) -> io::Result<Self> {
+        use rustix::fs::{FlockOperation, flock};
+        use std::os::unix::fs::DirBuilderExt;
+        let namespace = File::open(parent)?;
+        flock(&namespace, FlockOperation::LockShared)?;
+        let path = parent.join(format!("{JOB_PREFIX}{}", crate::util::random_hex(16)));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let lock = File::open(&path)?;
+        flock(&lock, FlockOperation::LockExclusive)?;
+        Ok(Self { path, _lock: lock })
     }
 }
 
-fn convert_snapshot(bytes: Vec<u8>, cmd: &mut Command, ext: &str, parent: &Path) -> Result<Image, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = parent.join(format!("decode-{}", crate::util::random_hex(16)));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
-    let dir = ConversionDir(dir);
-    let input = dir.0.join(format!("input.{ext}"));
-    let output = dir.0.join("output.png");
+impl Drop for ConversionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// On startup remove only our own abandoned job directories, never another
+/// application's file, a symlink, or a job whose owning worker is still live.
+pub(crate) fn clean_abandoned_conversions(parent: &Path) -> io::Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::OpenOptionsExt;
+    let namespace = File::open(parent)?;
+    flock(&namespace, FlockOperation::LockExclusive)?;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().and_then(|n| n.strip_prefix(JOB_PREFIX)).is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(lock) = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path) else { continue };
+        if flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err("conversion cancelled".into()) } else { Ok(()) }
+}
+
+fn convert_snapshot(bytes: Vec<u8>, cmd: &mut Command, ext: &str, parent: &Path, cancel: &AtomicBool) -> Result<Image, String> {
+    check_cancel(cancel)?;
+    let dir = ConversionDir::create(parent).map_err(|e| e.to_string())?;
+    let input = dir.path.join(format!("input.{ext}"));
+    let output = dir.path.join("output.png");
     std::fs::write(&input, bytes).map_err(|e| e.to_string())?;
-    run_decoder(cmd.arg(input).arg(&output), Duration::from_secs(20))?;
+    run_decoder(cmd.arg(input).arg(&output), Duration::from_secs(20), cancel)?;
     let png = crate::util::read_limited(&output, MAX_FILE).map_err(|e| e.to_string())?;
+    drop(dir); // No scratch files are needed during the in-process PNG decode.
+    check_cancel(cancel)?;
     decode_png(&png)
 }
 
-fn run_decoder(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+fn run_decoder(cmd: &mut Command, timeout: Duration, cancel: &AtomicBool) -> Result<(), String> {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
     use std::os::unix::process::CommandExt;
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: the child only reads and lowers resource limits before exec.
+    check_cancel(cancel)?;
+    let parent = rustix::process::getpid();
+    // SAFETY: only prctl, getppid and resource-limit syscalls between fork and exec.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            // The kernel kills this decoder if the thread supervising it dies,
+            // even on SIGKILL or exec on another thread. Check for the fork race.
+            rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))?;
+            if rustix::process::getppid() != Some(parent) {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
             // Allow native decoder working buffers in addition to the final pixel buffer.
             for (resource, cap) in [(Resource::As, 4 * MAX_BYTES as u64), (Resource::Fsize, MAX_FILE), (Resource::Core, 0)] {
                 let inherited = getrlimit(resource);
@@ -275,6 +343,7 @@ fn run_decoder(cmd: &mut Command, timeout: Duration) -> Result<(), String> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => return Err(format!("conversion failed ({status})")),
+            Ok(None) if cancel.load(Ordering::Relaxed) => break "conversion cancelled".to_owned(),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => break "conversion timed out".to_owned(),
             Err(e) => break e.to_string(),
@@ -414,6 +483,14 @@ fn encode_with_tool(img: &Image, ext: &str, tool: &str, args: &[&str], out_flag:
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn png_round_trip() {
         let mut img = Image::filled(37, 21, 0xFF102030).unwrap();
@@ -453,7 +530,7 @@ mod tests {
         let png = encode_png(&Image::filled(2, 3, 0xff102030).unwrap(), false).unwrap();
         let dir = std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8)));
         std::fs::create_dir(&dir).unwrap();
-        let img = convert_snapshot(png, &mut Command::new("cp"), "avif", &dir).unwrap();
+        let img = convert_snapshot(png, &mut Command::new("cp"), "avif", &dir, &AtomicBool::new(false)).unwrap();
         assert_eq!(img.size(), (2, 3));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(dir).unwrap();
@@ -464,7 +541,7 @@ mod tests {
     fn opens_avif_and_jxl_files() {
         let dir = std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8)));
         std::fs::create_dir(&dir).unwrap();
-        let dir = ConversionDir(dir);
+        let dir = TestDir(dir);
         let input = dir.0.join("source.png");
         let png = encode_png(&Image::filled(16, 16, 0xff102030).unwrap(), false).unwrap();
         std::fs::write(&input, png).unwrap();
@@ -477,7 +554,55 @@ mod tests {
 
     #[test]
     fn decoder_deadline_reaps_the_child() {
-        assert_eq!(run_decoder(Command::new("sleep").arg("1"), Duration::from_millis(5)), Err("conversion timed out".into()));
+        assert_eq!(run_decoder(Command::new("sleep").arg("1"), Duration::from_millis(5), &AtomicBool::new(false)), Err("conversion timed out".into()));
+    }
+
+    #[test]
+    fn cancellation_reaps_a_running_decoder_and_removes_its_snapshot() {
+        let root = TestDir(std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8))));
+        std::fs::create_dir(&root.0).unwrap();
+        let pid_file = root.0.join("ready");
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", r#"echo $$ > "$1"; exec sleep 2"#, "decoder"]).arg(&pid_file);
+                convert_snapshot(vec![1, 2, 3], &mut cmd, "avif", &root.0, &cancel)
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let pid = loop {
+                if let Ok(id) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = id.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "decoder not ready");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(job.join().unwrap(), Err(e) if e == "conversion cancelled"));
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        });
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1); // Only the test's ready file.
+    }
+
+    #[test]
+    fn startup_cleanup_preserves_live_jobs_and_unrelated_paths() {
+        use std::os::unix::fs::symlink;
+        let root = TestDir(std::env::temp_dir().join(format!("flatshot-test-{}", crate::util::random_hex(8))));
+        std::fs::create_dir(&root.0).unwrap();
+        let live = ConversionDir::create(&root.0).unwrap();
+        let orphan = root.0.join(format!("{JOB_PREFIX}{}", "a".repeat(32)));
+        std::fs::create_dir(&orphan).unwrap();
+        std::fs::write(orphan.join("output.png"), b"fixture").unwrap();
+        let unrelated = root.0.join("decoder-job-not-ours");
+        std::fs::create_dir(&unrelated).unwrap();
+        let alias = root.0.join(format!("{JOB_PREFIX}{}", "b".repeat(32)));
+        symlink(&unrelated, &alias).unwrap();
+
+        clean_abandoned_conversions(&root.0).unwrap();
+        assert!(!orphan.exists());
+        assert!(live.path.is_dir() && unrelated.is_dir() && alias.is_symlink());
     }
 
     #[test]

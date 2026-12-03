@@ -95,8 +95,8 @@ impl App {
         let (tx, result) = mpsc::channel();
         let source = path.to_owned();
         let waker = self.waker.clone();
-        let worker = std::thread::Builder::new().name("flatshot-open-image".into()).spawn(move || {
-            let _ = tx.send(crate::codec::decode_file(&source));
+        let worker = self.image_workers.spawn("flatshot-open-image", move |cancel| {
+            let _ = tx.send(crate::codec::decode_file_cancellable(&source, cancel));
             waker();
         });
         if let Err(e) = worker {
