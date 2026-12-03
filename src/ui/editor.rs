@@ -7,6 +7,7 @@
 //! window system: what it needs done outside (the clipboard, a file
 //! dialog, closing) it asks for with [`Request`]s.
 
+pub use crate::output::SaveTarget;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -327,6 +328,11 @@ pub fn initial_size(size: (f32, f32), monitor: (f32, f32), bar: f32) -> (u32, u3
 
 impl Editor {
     pub fn new(image: Image, dpr: f32, path: PathBuf, cfg: Config) -> Editor {
+        let target = SaveTarget::open(&path).ok();
+        Self::build(image, dpr, path, cfg, target)
+    }
+
+    fn build(image: Image, dpr: f32, path: PathBuf, cfg: Config, target: Option<SaveTarget>) -> Editor {
         let alpha = image.has_alpha();
         let tool = Tool::from_id(&cfg.default_tool).filter(|t| t.uses_color()).unwrap_or(Tool::Pen);
         let keymap = Keymap::new(&cfg.keys);
@@ -336,7 +342,7 @@ impl Editor {
         let mut ed = Editor {
             image: Arc::new(image),
             dpr: dpr.max(0.25),
-            target: SaveTarget::open(&path).ok(),
+            target,
             path,
             unwritten: false,
             untitled: None,
@@ -422,7 +428,7 @@ impl Editor {
 
     /// An editor for a picture that isn't in `path` yet (the clipboard's).
     pub fn unwritten(image: Image, dpr: f32, path: PathBuf, cfg: Config) -> Editor {
-        let mut ed = Editor::new(image, dpr, path, cfg);
+        let mut ed = Editor::build(image, dpr, path.clone(), cfg, SaveTarget::output(&path).ok());
         ed.unwritten = true;
         ed.refresh_bar();
         ed
@@ -2031,9 +2037,9 @@ impl Editor {
         }
         let target = match self.target.take() {
             Some(t) if t.is_for(&self.path) => Ok(t),
-            _ => SaveTarget::open(&self.path),
+            _ => SaveTarget::output(&self.path),
         };
-        self.save_in(target)
+        self.save_in(target, None, true)
     }
 
     pub fn save_as(&mut self) {
@@ -2043,7 +2049,19 @@ impl Editor {
 
     /// Save to `path` (chosen just now: Save as).
     pub fn save_to(&mut self, path: &Path) -> bool {
-        self.save_in(SaveTarget::open(path))
+        self.save_in(SaveTarget::output(path), None, false)
+    }
+
+    /// Commit an automatically suggested name exclusively when the dialog is unavailable.
+    pub fn save_suggested(&mut self) -> bool {
+        let (path, suffix) = if self.is_untitled() {
+            (self.path.clone(), "_")
+        } else {
+            let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+            let ext = self.path.extension().map(|e| e.to_string_lossy()).unwrap_or("png".into());
+            (self.path.with_file_name(format!("{stem}-annotated.{ext}")), "-")
+        };
+        self.save_in(SaveTarget::create_output(&path), Some(suffix), false)
     }
 
     /// Save as was cancelled: nothing saved, and the window stays.
@@ -2051,15 +2069,23 @@ impl Editor {
         self.close_when_saved = false;
     }
 
-    fn save_in(&mut self, target: Result<SaveTarget, String>) -> bool {
+    fn save_in(&mut self, target: Result<SaveTarget, String>, unique_suffix: Option<&str>, saving_back: bool) -> bool {
         let mut clock = crate::timing::Clock::new("editor save");
         let mut size = (0, 0);
-        let written = target.and_then(|target| {
-            let img = self.render()?;
-            clock.step("drawn", format!("{} × {}, {} drawings", img.width(), img.height(), self.shapes.len()));
-            size = img.size();
-            let result = write_picture(&img, &target, &self.cfg, img.has_alpha());
-            self.target = Some(target);
+        let written = target.and_then(|mut target| {
+            let result = (|| {
+                let img = self.render()?;
+                clock.step("drawn", format!("{} × {}, {} drawings", img.width(), img.height(), self.shapes.len()));
+                size = img.size();
+                let bytes = picture_bytes(&img, &target, &self.cfg, img.has_alpha())?;
+                match unique_suffix {
+                    Some(suffix) => target.write_new(&bytes, suffix),
+                    None => target.write(&bytes),
+                }
+            })();
+            if result.is_ok() || saving_back {
+                self.target = Some(target);
+            }
             result
         });
         match written {
@@ -2555,78 +2581,17 @@ fn ask_button_at(view: (f32, f32), at: Point) -> Option<Answer> {
     ask_buttons(view).into_iter().find(|(_, r, ..)| r.contains(at)).map(|(a, ..)| a)
 }
 
-/// A file to save to, in a folder held open from the moment the file was
-/// chosen: a link put in the file's place later is replaced, never
-/// followed, and the folder can't be swapped for another.
-pub struct SaveTarget {
-    /// with the links it had when chosen resolved (one the user opened a
-    /// picture through saves to that picture)
-    pub path: PathBuf,
-    /// as it was given
-    given: PathBuf,
-    dir: std::os::fd::OwnedFd,
-    name: std::ffi::OsString,
-}
-
-impl SaveTarget {
-    pub fn open(path: &Path) -> Result<SaveTarget, String> {
-        use rustix::fs::{Mode, OFlags};
-        let resolved = match std::fs::canonicalize(path) {
-            Ok(p) => p,
-            Err(_) => {
-                // (a new file: its folder resolved)
-                let parent = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                let name = path.file_name().ok_or_else(|| format!("{} names no file", path.display()))?;
-                std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", parent.display()))?.join(name)
-            }
-        };
-        let (Some(parent), Some(name)) = (resolved.parent(), resolved.file_name()) else {
-            return Err(format!("{} names no file", path.display()));
-        };
-        let dir =
-            rustix::fs::open(parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|e| format!("{}: {e}", parent.display()))?;
-        let name = name.to_os_string();
-        Ok(SaveTarget { path: resolved, given: path.to_path_buf(), dir, name })
-    }
-
-    /// Is this where `path` saves?
-    pub fn is_for(&self, path: &Path) -> bool {
-        self.path == path || self.given == path
-    }
-
-    /// Put `bytes` in the file: written to a new file beside it, then
-    /// renamed into its place, so a failed write never leaves half a file.
-    pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-        use std::io::Write;
-        let fail = |e: &dyn std::fmt::Display| format!("could not write {}: {e}", self.path.display());
-        let temp = format!(".{}.{}.tmp", self.name.to_string_lossy(), crate::util::random_hex(4));
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&self.dir, temp.as_str(), flags, Mode::from_raw_mode(0o600)).map_err(|e| fail(&e))?;
-        // (the file keeps who may read it)
-        if let Ok(st) = rustix::fs::statat(&self.dir, self.name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
-        {
-            let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(st.st_mode & 0o777));
-        }
-        let written = std::fs::File::from(fd).write_all(bytes);
-        let placed =
-            written.map_err(|e| fail(&e)).and_then(|()| rustix::fs::renameat(&self.dir, temp.as_str(), &self.dir, self.name.as_os_str()).map_err(|e| fail(&e)));
-        if placed.is_err() {
-            let _ = rustix::fs::unlinkat(&self.dir, temp.as_str(), AtFlags::empty());
-        }
-        placed
-    }
-}
-
 /// Write `img` to `target` in the format its extension names (PNG if none
 /// can be written here).
 pub fn write_picture(img: &Image, target: &SaveTarget, cfg: &Config, alpha: bool) -> Result<(), String> {
+    target.write(&picture_bytes(img, target, cfg, alpha)?)
+}
+
+fn picture_bytes(img: &Image, target: &SaveTarget, cfg: &Config, alpha: bool) -> Result<Vec<u8>, String> {
     let ext = target.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ext = if ext == "jpeg" { "jpg".to_string() } else { ext };
     let format = crate::codec::writable_formats().iter().find(|f| f.0 == ext).map(|f| f.0).unwrap_or("png");
-    let bytes = if format == "png" { crate::codec::encode_png(img, alpha)? } else { crate::codec::encode(img, format, cfg.quality.clamp(1, 100) as u8)? };
-    target.write(&bytes)
+    if format == "png" { crate::codec::encode_png(img, alpha) } else { crate::codec::encode(img, format, cfg.quality.clamp(1, 100) as u8) }
 }
 
 #[cfg(test)]

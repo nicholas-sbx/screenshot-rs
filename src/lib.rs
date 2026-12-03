@@ -29,6 +29,7 @@ pub mod keys;
 pub mod keyseq;
 pub mod mem;
 pub mod ocr;
+mod output;
 pub mod platform;
 pub mod record;
 pub mod render;

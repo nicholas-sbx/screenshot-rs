@@ -4,7 +4,7 @@ use flatshot::image::Image;
 use flatshot::render::{self, Align, Painter, Pen, icons, text};
 
 fn main() {
-    let out = std::env::args().nth(1).unwrap_or("/tmp/render_check.png".into());
+    let out = std::env::args_os().nth(1).expect("usage: render_check OUTPUT.png");
     let scale = 2.0;
     let (w, h) = (900u32, 420u32);
     let mut img = Image::filled((w as f32 * scale) as u32, (h as f32 * scale) as u32, 0xFF1A1A22).unwrap();
@@ -39,6 +39,6 @@ fn main() {
             p.fill_path(&path, render::Color::rgb(0xFF6A3D));
         }
     }
-    std::fs::write(&out, flatshot::codec::encode_png(&img, false).unwrap()).unwrap();
-    println!("wrote {out}");
+    let saved = flatshot::deliver::write_unique(std::path::Path::new(&out), &flatshot::codec::encode_png(&img, false).unwrap()).unwrap();
+    println!("wrote {}", saved.display());
 }

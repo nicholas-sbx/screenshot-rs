@@ -212,6 +212,27 @@ $BIN -l --no-copy > /dev/null && expect_size "last region" "$(newest)" "320 240"
 $BIN -m --no-copy > /dev/null && expect_size "current monitor" "$(newest)" "1600 1000" || fail "--monitor failed"
 $BIN -r 64x48+0+0 -o - --no-copy > "$work/stdout.png" && expect_size "PNG to stdout" "$work/stdout.png" "64 48" || fail "-o - failed"
 
+# The regular CLI output path publishes a private replacement and refuses
+# read-only files and directory-only spellings without modifying them.
+chosen=$work/explicit.png
+printf old > "$chosen"; chmod 664 "$chosen"
+if $BIN -r 64x48+0+0 --no-copy -o "$chosen" >/dev/null && [ "$(stat -c %a "$chosen")" = 600 ]; then
+    expect_size "private explicit replacement" "$chosen" "64 48"
+else
+    fail "explicit replacement failed or granted non-owner access"
+fi
+printf keep > "$chosen"; chmod 444 "$chosen"
+if $BIN -r 64x48+0+0 --no-copy -o "$chosen" >/dev/null 2>&1 || [ "$(cat "$chosen")" != keep ]; then
+    fail "read-only output was not preserved"
+else
+    pass "read-only output refused"
+fi
+if $BIN -r 64x48+0+0 --no-copy -o "$work/missing/shot.png/." >/dev/null 2>&1 || [ -e "$work/missing" ]; then
+    fail "directory-only output not rejected before creating parents"
+else
+    pass "directory-only output refused"
+fi
+
 # 9. The tray app, with stand-ins for KDE's services (as on KDE's X11 session).
 cat > "$work/tray.sh" <<SH
 #!/usr/bin/env bash

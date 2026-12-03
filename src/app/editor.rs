@@ -82,12 +82,10 @@ impl App {
                 return false;
             }
         };
-        self.open_editor_on(image, save_to.unwrap_or_else(|| path.to_path_buf()))
-    }
-
-    /// An editor window for `image`, saved to `target`.
-    fn open_editor_on(&mut self, image: Image, target: PathBuf) -> bool {
-        self.open_editor_window(|dpr, cfg| Editor::new(image, dpr, target, cfg))
+        match save_to {
+            Some(output) => self.open_unwritten_editor(image, output),
+            None => self.open_editor_window(|dpr, cfg| Editor::new(image, dpr, path.to_path_buf(), cfg)),
+        }
     }
 
     /// An editor window for `image`, which isn't in `target` yet.
@@ -282,24 +280,7 @@ impl App {
                         // No file dialog here: a picture in no file yet goes where
                         // a capture would; one in a file beside it, under a new name.
                         crate::timing::log(format!("no file dialog ({e})"));
-                        let p = &w.ed.path;
-                        let target = if w.ed.is_untitled() {
-                            if let Some(dir) = p.parent() {
-                                let _ = std::fs::create_dir_all(dir);
-                            }
-                            unused_name(p)
-                        } else {
-                            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
-                            let ext = p.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
-                            let mut target = p.with_file_name(format!("{stem}-annotated.{ext}"));
-                            let mut n = 1;
-                            while target.exists() && n < 1000 {
-                                target = p.with_file_name(format!("{stem}-annotated-{n}.{ext}"));
-                                n += 1;
-                            }
-                            target
-                        };
-                        w.ed.save_to(&target);
+                        w.ed.save_suggested();
                     }
                 }
             }
@@ -417,16 +398,6 @@ impl App {
             Err(e) => self.report_failure("No file dialog", &format!("The desktop has no file dialog to offer ({e}). Use flatshot-rs -i FILE instead.")),
         }
     }
-}
-
-/// `path`, or `name_1.ext`, `name_2.ext`... if a file is there already.
-fn unused_name(path: &Path) -> PathBuf {
-    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Screenshot".into());
-    let ext = path.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
-    (0..10_000)
-        .map(|n| if n == 0 { path.to_path_buf() } else { path.with_file_name(format!("{stem}_{n}.{ext}")) })
-        .find(|p| p.symlink_metadata().is_err())
-        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The clipboard's picture through wl-paste: its type, and the data.
