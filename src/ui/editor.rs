@@ -168,14 +168,17 @@ impl DrawingsMut for Shapes<'_> {
     fn get_mut(&mut self, i: usize) -> &mut Shape {
         &mut self.list[i].1
     }
-    fn commit(&mut self, shape: Shape) {
+    fn commit(&mut self, mut shape: Shape) {
+        if shape.order == u64::MAX {
+            shape.order = *self.next_id;
+        }
         self.list.push((*self.next_id, shape));
         *self.next_id += 1;
     }
 }
 
 /// The picture and its drawings as last drawn, at the view's zoom.
-type Layer = ((u32, u32, i64, i64, i64, u64, u64), Image);
+type Layer = ((u32, u32, i64, i64, i64, u64, u64, usize), Image);
 /// Beautify's background and shadow, and where the picture goes on it.
 type Backdrop = ((usize, u64), Arc<Image>, IPoint);
 
@@ -1169,8 +1172,7 @@ impl Editor {
     }
 
     fn commit(&mut self, shape: Shape) {
-        self.shapes.push((self.next_id, shape));
-        self.next_id += 1;
+        Shapes { list: &mut self.shapes, next_id: &mut self.next_id }.commit(shape);
         self.undone.clear();
         self.changed();
     }
@@ -1979,13 +1981,44 @@ impl Editor {
 
     // -- output ----------------------------------------------------------------------------
 
+    /// Layers in paint order, separate from chronological undo history.
+    fn layers(&self) -> (Vec<&Shape>, usize) {
+        let live = self.active.iter().chain(self.selection.moving()).chain(self.text_edit.iter());
+        let first = live.clone().map(|s| s.order).min();
+        let mut layers: Vec<_> = self.shapes.iter().map(|(_, s)| s).filter(|s| !s.hidden).chain(live).collect();
+        layers.sort_by_key(|s| s.order);
+        // Only cache what's strictly below the live edit. A magnifier above a
+        // moving cover must be repainted, not reused from the committed layer.
+        let mut split = first.map_or(layers.len(), |order| layers.partition_point(|s| s.order < order));
+        // Spotlights are one shared mask, including a spotlight currently edited.
+        if layers[split..].iter().any(|s| s.spotlight().is_some()) && layers[..split].iter().any(|s| s.spotlight().is_some()) {
+            split = 0;
+        }
+        (layers, split)
+    }
+
+    /// Snap the visible gesture to the same undo step as a pointer release.
+    fn finish_output_edits(&mut self) -> Result<(), String> {
+        if self.active.as_ref().is_some_and(|s| !s.is_valid()) {
+            return Err("Finish drawing before copying or saving".into());
+        }
+        if let Some(shape) = self.active.take() {
+            self.commit(shape);
+        }
+        if self.selection.dragging() {
+            self.with_selection(|sel, d| sel.release(d));
+        }
+        self.commit_text();
+        Ok(())
+    }
+
     /// The picture with the drawings on it, at full resolution.
     pub fn render(&mut self) -> Result<Image, String> {
-        self.commit_text();
+        self.finish_output_edits()?;
         let mut out = (*self.image).clone();
         if self.shapes.iter().any(|(_, s)| !s.hidden) {
             let mut p = Painter::new(out.pixmap_mut(), self.dpr);
-            crate::ui::shapes::paint_all(&mut p, self.shapes.iter().filter(|(_, s)| !s.hidden).map(|(_, s)| s), &self.image, self.dpr);
+            shapes::paint_all(&mut p, self.layers().0, &self.image, self.dpr);
         }
         if !self.has_alpha() {
             out.force_opaque();
@@ -2037,7 +2070,9 @@ impl Editor {
     }
 
     pub fn save_as(&mut self) {
-        self.commit_text();
+        if let Err(e) = self.finish_output_edits() {
+            return self.say(e);
+        }
         self.requests.push(Request::SaveAs);
     }
 
@@ -2214,7 +2249,9 @@ impl Editor {
         let area = self.canvas_rect();
         let s = self.scale;
         let dev = IRect::new((area.x * s).round() as i32, (area.y * s).round() as i32, (area.w * s).round() as i32, (area.h * s).round() as i32);
-        // The picture and what's committed: kept as drawn until they or the view change.
+        let (layers, split) = self.layers();
+        let (lower, live) = layers.split_at(split);
+        // The picture and the layers below the edit: kept until they or the view change.
         let key = (
             (dev.w.max(1)) as u32,
             (dev.h.max(1)) as u32,
@@ -2223,13 +2260,14 @@ impl Editor {
             (self.zoom * 4096.0) as i64,
             self.shapes_version,
             if self.beauty_on { self.beauty_version + 1 } else { 0 },
+            split,
         );
         {
             let mut layer = self.layer.borrow_mut();
             if layer.as_ref().is_none_or(|(k, _)| *k != key)
                 && let Ok(mut img) = Image::filled(key.0, key.1, c.ink.premul())
             {
-                self.draw_picture(&mut img);
+                self.draw_picture(&mut img, lower);
                 *layer = Some((key, img));
             }
         }
@@ -2239,22 +2277,14 @@ impl Editor {
         }
         let _ = region;
         // What's being drawn now.
-        if self.active.is_some() || self.text_edit.is_some() || self.selection.moving().is_some() {
+        if !live.is_empty() {
             let mut p = Painter::for_region(target.pixmap_mut(), s, origin);
             p.clip_rect(area);
             p.translate(area.x + self.offset.x, area.y + self.offset.y);
             p.scale_by(self.zoom, self.zoom);
             let (pw, ph) = picture_size(&self.image, self.dpr);
             p.clip_rect(Rect::new(0.0, 0.0, pw, ph));
-            let live = self.active.iter().chain(self.selection.moving()).chain(self.text_edit.iter());
-            if live.clone().any(Shape::samples_picture) {
-                let lower: Vec<_> = self.shapes.iter().filter(|(_, s)| !s.hidden).map(|(_, s)| s).collect();
-                crate::ui::shapes::paint_above(&mut p, &lower, live, &self.image, self.dpr);
-            } else {
-                for shape in live {
-                    shape.paint(&mut p, &self.image, self.dpr);
-                }
-            }
+            shapes::paint_above(&mut p, lower, live.iter().copied(), &self.image, self.dpr);
         }
         if self.tool == Tool::Select {
             // The selected drawing's frame and handles (past the picture's edges too).
@@ -2285,7 +2315,7 @@ impl Editor {
     }
 
     /// The picture at the view's zoom, with its frame and the drawings, on `img` (the canvas, device pixels).
-    fn draw_picture(&self, img: &mut Image) {
+    fn draw_picture(&self, img: &mut Image, lower: &[&Shape]) {
         let c = theme::c();
         let (pw, ph) = picture_size(&self.image, self.dpr);
         let mut p = Painter::new(img.pixmap_mut(), self.scale);
@@ -2310,12 +2340,12 @@ impl Editor {
             // Close up, whole pixels (as a paint program shows them); further out, smooth.
             p.draw_image(&self.image, frame, self.image.rect().to_f(), smooth);
         }
-        if self.shapes.iter().any(|(_, s)| !s.hidden) {
+        if !lower.is_empty() {
             p.translate(self.offset.x, self.offset.y);
             p.scale_by(self.zoom, self.zoom);
             // Only what's on the picture shows: nothing past its edges is saved.
             p.clip_rect(Rect::new(0.0, 0.0, pw, ph));
-            crate::ui::shapes::paint_all(&mut p, self.shapes.iter().filter(|(_, s)| !s.hidden).map(|(_, s)| s), &self.image, self.dpr);
+            shapes::paint_all(&mut p, lower.iter().copied(), &self.image, self.dpr);
         }
     }
 
@@ -2707,6 +2737,85 @@ mod tests {
             let export = ed.render().unwrap();
             assert_eq!(export.pixel(200, 150), covered, "{tool:?} export");
         }
+    }
+
+    #[test]
+    fn copying_during_edits_uses_the_visible_layer_order() {
+        let copy = |ed: &mut Editor| {
+            ed.key(&KeyPress { key: key::C, mods: keyseq::CTRL, ..Default::default() });
+            let requests = ed.take_requests();
+            let [Request::CopyImage(png)] = &requests[..] else { panic!("no clipboard PNG: {requests:?}") };
+            crate::codec::decode_png(png).unwrap()
+        };
+        for tool in [Tool::Magnify, Tool::Blur, Tool::Pixelate] {
+            let mut ed = editor();
+            ed.set_tool(Tool::Solid);
+            let (a, b) = (at(&ed, 60.0, 60.0), at(&ed, 215.0, 240.0));
+            ed.button(Button::Left, true, a, 0);
+            ed.pointer_motion(b, 0);
+            // Copy before button-up commits the new cover exactly once.
+            assert_eq!(copy(&mut ed).pixel(180, 150), ed.color().premul());
+            ed.button(Button::Left, false, b, 0);
+            assert_eq!(ed.shapes.len(), 1);
+
+            ed.set_tool(tool);
+            let (a, b) = (at(&ed, 100.0, 90.0), at(&ed, 270.0, 210.0));
+            ed.button(Button::Left, true, a, 0);
+            ed.pointer_motion(b, 0);
+            ed.button(Button::Left, false, b, 0);
+            let effect = ed.shapes[1].1.clone();
+            ed.set_tool(Tool::Select);
+            let grab = at(&ed, 85.0, 77.0);
+            ed.button(Button::Left, true, grab, 0);
+            ed.button(Button::Left, false, grab, 0);
+            ed.set_color(2);
+            for moved in [false, true] {
+                if moved {
+                    ed.button(Button::Left, true, grab, 0);
+                    ed.pointer_motion(at(&ed, 95.0, 77.0), 0);
+                    assert!(ed.selection.moving().is_some());
+                }
+                // Independent oracle: paint the cover, then feed that complete
+                // bitmap to the effect. No history traversal or layer sorting.
+                let cover = ed.selection.framed(&ShapesRef(&ed.shapes)).unwrap();
+                let mut under = (*ed.image).clone();
+                cover.paint(&mut Painter::new(under.pixmap_mut(), 1.0), &ed.image, 1.0);
+                let mut expected = under.clone();
+                effect.paint(&mut Painter::new(expected.pixmap_mut(), 1.0), &under, 1.0);
+                let mut preview = Image::new(900, 600).unwrap();
+                let region = preview.rect();
+                ed.paint_canvas(&mut preview.canvas(), (0, 0), region);
+                for x in [120, 180, 242, 255] {
+                    let screen = at(&ed, x as f32, 150.0);
+                    assert_eq!(preview.pixel(screen.x as u32, screen.y as u32), expected.pixel(x, 150), "{tool:?} preview at {x}, moved={moved}");
+                }
+                let png = copy(&mut ed);
+                assert_eq!(png.pixel(125, 150), cover.color.premul(), "{tool:?} protected interior");
+                assert!(png.data() == expected.data(), "{tool:?} complete clipboard image, moved={moved}");
+            }
+            ed.button(Button::Left, false, at(&ed, 95.0, 77.0), 0);
+            assert_eq!(ed.shapes.len(), 4, "copy and button-up are one move");
+        }
+    }
+
+    #[test]
+    fn save_as_finishes_a_valid_cover_before_opening_the_file_picker() {
+        let mut ed = editor();
+        ed.set_tool(Tool::Solid);
+        ed.button(Button::Left, true, at(&ed, 55.0, 55.0), 0);
+        ed.save_as();
+        assert!(ed.take_requests().is_empty(), "an incomplete gesture cannot export");
+        ed.pointer_motion(at(&ed, 125.0, 125.0), 0);
+        ed.save_as();
+        assert!(matches!(ed.take_requests()[..], [Request::SaveAs]));
+        let path = std::env::temp_dir().join(format!("flatshot-mid-edit-{}.png", crate::util::random_hex(8)));
+        assert!(ed.save_to(&path));
+        let png = crate::codec::decode_png(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(png.pixel(90, 90), ed.color().premul());
+        ed.button(Button::Left, false, at(&ed, 125.0, 125.0), 0);
+        assert_eq!(ed.shapes.len(), 1);
+        assert!(!ed.dirty);
     }
 
     #[test]

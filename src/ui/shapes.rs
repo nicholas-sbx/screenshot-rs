@@ -266,7 +266,8 @@ pub struct Shape {
     pub hidden: bool,
     pub replaces: Option<usize>,
     /// where it is in the stack of drawings across every monitor: they're
-    /// painted (and picked) lowest first (0 until the session stamps it)
+    /// painted lowest first. A new, uncommitted drawing is on top; edits
+    /// keep their original position regardless of when they enter undo history.
     pub order: u64,
 }
 
@@ -293,7 +294,7 @@ impl Shape {
             Tool::Magnify => Kind::Magnify(Drag::new(pos, false)),
             _ => return None,
         };
-        Some(Shape { kind, color, size, hidden: false, replaces: None, order: 0 })
+        Some(Shape { kind, color, size, hidden: false, replaces: None, order: u64::MAX })
     }
 
     pub fn text(pos: Point, color: Color, size: usize, style: TextStyle) -> Shape {
@@ -303,22 +304,22 @@ impl Shape {
             size,
             hidden: false,
             replaces: None,
-            order: 0,
+            order: u64::MAX,
         }
     }
 
     pub fn counter(pos: Point, color: Color, size: usize, number: u32) -> Shape {
-        Shape { kind: Kind::Counter { pos, number }, color, size, hidden: false, replaces: None, order: 0 }
+        Shape { kind: Kind::Counter { pos, number }, color, size, hidden: false, replaces: None, order: u64::MAX }
     }
 
     /// A change to the editor's picture, as an undo step.
     pub fn step(step: std::rc::Rc<crate::ui::picture::Step>) -> Shape {
-        Shape { kind: Kind::Step(step), color: Color::BLACK, size: 0, hidden: false, replaces: None, order: 0 }
+        Shape { kind: Kind::Step(step), color: Color::BLACK, size: 0, hidden: false, replaces: None, order: u64::MAX }
     }
 
     /// Nothing, in place of drawing `index` (deleted).
     pub fn removed(of: &Shape, index: usize) -> Shape {
-        Shape { kind: Kind::Removed, color: of.color, size: of.size, hidden: false, replaces: Some(index), order: 0 }
+        Shape { kind: Kind::Removed, color: of.color, size: of.size, hidden: false, replaces: Some(index), order: of.order }
     }
 
     /// Nothing to see or pick up: a deleted drawing, or a step changing the picture.
@@ -1143,7 +1144,7 @@ pub fn copy_for_editing(s: &Shape, index: usize) -> Option<Shape> {
         size: s.size,
         hidden: false,
         replaces: Some(index),
-        order: 0,
+        order: s.order,
     })
 }
 

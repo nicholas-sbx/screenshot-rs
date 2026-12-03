@@ -217,6 +217,7 @@ fn all(tmp: &Path, out: &Option<PathBuf>) -> R {
     overlay_basics(tmp, out, desktop.clone())?;
     codes_on_demand(tmp, desktop.clone())?;
     select_tool(tmp, out, desktop.clone())?;
+    sampled_layers_during_edits(tmp)?;
     keys_and_text(tmp, out, desktop.clone())?;
     pointer_and_panels(tmp, out, desktop.clone())?;
     snapping(tmp, desktop.clone())?;
@@ -681,6 +682,46 @@ fn select_tool(tmp: &Path, out: &Option<PathBuf>, desktop: Arc<Image>) -> R {
     Ok(())
 }
 
+/// Repaint only the device rectangles the compositor is told changed. A
+/// magnifier's output extends beyond the cover whose colour it samples.
+fn sampled_layers_during_edits(tmp: &Path) -> R {
+    let base = Arc::new(Image::filled(800, 600, 0xFF404040)?);
+    let mut s = session(test_config(tmp), Request::default(), vec![image_screen(base, (800, 600))], FakeRecorder { problem: None, span: false });
+    s.pointer_enter(0, Point::new(360.0, 240.0));
+    s.set_tool(Tool::Solid);
+    s.set_color(0);
+    let first = s.st.color().premul();
+    drag(&mut s, 0, Point::new(355.0, 210.0), Point::new(460.0, 420.0), 0);
+    s.set_tool(Tool::Magnify);
+    s.set_size(1);
+    drag(&mut s, 0, Point::new(320.0, 270.0), Point::new(520.0, 390.0), 0);
+    s.set_tool(Tool::Select);
+    let grab = Point::new(385.0, 235.0);
+    click(&mut s, 0, grab, 0);
+    let mut preview = frame(&mut s, 0)?;
+    let probe = (490, 330);
+    check!(preview.pixel(probe.0, probe.1) == first, "initial sample");
+    s.set_color(2);
+    let recoloured = s.st.color().premul();
+    check!(first != recoloured);
+    let rect = preview.rect();
+    for damage in s.damage(0).rects_in(rect) {
+        let mut tile = Image::new(damage.w as u32, damage.h as u32)?;
+        s.paint(0, &mut tile.canvas(), (damage.x, damage.y), damage);
+        preview.blit(&tile, damage.x, damage.y);
+    }
+    check!(preview.pixel(probe.0, probe.1) == recoloured, "dependent magnifier pixels weren't repainted");
+    // The keyboard's full-monitor capture during a move uses the same layer.
+    s.button(0, Button::Left, true, grab, 0);
+    s.pointer_motion(0, Point::new(390.0, 235.0), 0, false);
+    check!(s.overlays[0].selection.moving().is_some());
+    check!(frame(&mut s, 0)?.pixel(probe.0, probe.1) == recoloured, "live moving cover");
+    tap(&mut s, 0, key::C, "c", CTRL);
+    let Some(Outcome::Image { image, .. }) = s.take_outcome() else { return Err("no keyboard capture during edit".into()) };
+    check!(image.pixel(probe.0, probe.1) == recoloured, "keyboard capture during edit");
+    Ok(())
+}
+
 /// Codes hidden at the start: nothing is looked for until they're shown.
 fn codes_on_demand(tmp: &Path, desktop: Arc<Image>) -> R {
     let cfg = Config { show_codes: false, ..test_config(tmp) };
@@ -976,11 +1017,11 @@ fn stacking_across_monitors(tmp: &Path, out: &Option<PathBuf>) -> R {
     let edge = Point::new(a.geometry().right() + a.reach() + 4.0 - 800.0, a.geometry().center().y);
     s.pointer_motion(1, edge, 0, false);
     check!(s.cursor(1) == CursorShape::ResizeEW, "{:?} over the handle on the other monitor", s.cursor(1));
-    // Moved (from the other monitor), it comes to the top: on both monitors.
+    // Moving the lower drawing from another monitor preserves its layer on both.
     drag(&mut s, 1, Point::new(80.0, 395.0), Point::new(80.0, 390.0), 0);
     let (l, r) = (frame(&mut s, 0)?, frame(&mut s, 1)?);
-    check!(l.pixel(790, 350) == first && r.pixel(10, 350) == first, "the moved drawing isn't on top on both monitors");
-    // Restyled (picked where it sticks out), the other one comes back on top.
+    check!(l.pixel(790, 350) == second && r.pixel(10, 350) == second, "moving a drawing changed its layer");
+    // Restyling the upper drawing leaves it on top.
     click(&mut s, 0, Point::new(790.0, 420.0), 0);
     check!(s.overlays[1].selection.current(&s.overlays[1].annotations).is_some(), "the other drawing wasn't picked");
     s.set_color(4);
