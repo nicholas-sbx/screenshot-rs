@@ -3,6 +3,7 @@
 //! their own, only while it's open), and what it asks of the desktop.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Instant, SystemTime};
 
@@ -47,9 +48,12 @@ impl Painted for RecentPaint<'_> {
 }
 
 /// Make the cards' pictures, one after another, until the window's gone.
-fn thumbnailer(jobs: mpsc::Receiver<Entry>, made: mpsc::Sender<(PathBuf, Option<Image>)>, waker: Waker) {
+fn thumbnailer(jobs: mpsc::Receiver<Entry>, made: mpsc::Sender<(PathBuf, Option<Image>)>, waker: Waker, cancel: &AtomicBool) {
     while let Ok(e) = jobs.recv() {
-        let picture = thumbnail(&e);
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let picture = thumbnail(&e, cancel);
         if made.send((e.path, picture)).is_err() {
             return;
         }
@@ -59,9 +63,9 @@ fn thumbnailer(jobs: mpsc::Receiver<Entry>, made: mpsc::Sender<(PathBuf, Option<
 
 /// A capture's picture, at most THUMB_MAX: the file itself, or a
 /// recording's first frame (kept when it was saved).
-fn thumbnail(e: &Entry) -> Option<Image> {
+fn thumbnail(e: &Entry, cancel: &AtomicBool) -> Option<Image> {
     let file = if e.is_video() { e.thumbnail.as_deref()? } else { e.path.as_path() };
-    let img = crate::codec::decode_file(file).ok()?;
+    let img = crate::codec::decode_file_cancellable(file, cancel).ok()?;
     let (w, h) = img.size();
     let k = (THUMB_MAX.0 as f64 / w as f64).min(THUMB_MAX.1 as f64 / h as f64);
     if k >= 1.0 {
@@ -71,12 +75,12 @@ fn thumbnail(e: &Entry) -> Option<Image> {
 }
 
 /// A picture's PNG, for the clipboard: a PNG file as it is, else converted.
-fn png_of(path: &Path) -> Result<Vec<u8>, String> {
+fn png_of(path: &Path, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let bytes = crate::util::read_limited(path, MAX_COPY).map_err(|e| e.to_string())?;
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Ok(bytes);
     }
-    crate::codec::encode_png(&crate::codec::decode_file(path)?, true)
+    crate::codec::encode_png(&crate::codec::decode_file_cancellable(path, cancel)?, true)
 }
 
 impl App {
@@ -99,7 +103,7 @@ impl App {
         let (jobs, rx) = mpsc::channel();
         let (tx, made) = mpsc::channel();
         let waker = self.waker.clone();
-        let _ = std::thread::Builder::new().name("flatshot-thumbnails".into()).spawn(move || thumbnailer(rx, tx, waker));
+        let _ = self.image_workers.spawn("flatshot-thumbnails", move |cancel| thumbnailer(rx, tx, waker, cancel));
         let read_at = history::changed();
         self.recent = Some(RecentWin { r: Recent::new(history::load()), jobs, made, read_at });
         self.serve_recent();
@@ -219,7 +223,7 @@ impl App {
             return;
         }
         let path = e.path.clone();
-        let _ = std::thread::Builder::new().name("flatshot-copy".into()).spawn(move || match png_of(&path) {
+        let _ = self.image_workers.spawn("flatshot-copy", move |cancel| match png_of(&path, cancel) {
             Ok(png) => slot.fill(Arc::new(png)),
             Err(err) => {
                 crate::warn!("could not copy {}: {err}", path.display());

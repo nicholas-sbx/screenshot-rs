@@ -5,7 +5,7 @@
 # ffmpeg's x11grab and the bar outside the area, instant captures, and the
 # tray app against stand-ins for KDE's services.
 #
-# Needs Xvfb, ffmpeg (with x11grab) and dbus (dbus-run-session).
+# Needs Xvfb, ffmpeg (with x11grab), avifenc and dbus (dbus-run-session).
 #
 # Run from the repository root after `cargo build --bins --examples`. BIN
 # picks the flatshot binary (default target/debug/flatshot-rs).
@@ -63,6 +63,7 @@ trap 'kill $xvfb_pid 2>/dev/null || true; rm -rf "$work"' EXIT
 for _ in $(seq 100); do [ -e "/tmp/.X11-unix/X$n" ] && break; sleep 0.1; done
 export DISPLAY=":$n"
 echo "Xvfb is up on $DISPLAY"
+dbus-run-session -- python3 tests/decoder-lifetime.py "$BIN"
 
 # 1. The overlay: drag a region (not copied: the run ends as soon as it's saved).
 $BIN -v --no-copy > "$work/region.log" 2>&1 &

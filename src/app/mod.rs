@@ -7,6 +7,7 @@ mod caret;
 mod countdown;
 mod editor;
 mod finish;
+mod image_workers;
 mod ocr;
 mod pins;
 mod recent;
@@ -88,6 +89,7 @@ pub struct App {
     /// annotation editor windows
     editors: Vec<editor::EditorWin>,
     next_editor: u32,
+    opening_image: Option<editor::OpeningImage>,
     /// "Annotate an image…": the file dialog's answer
     open_dialog: Option<mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
     /// the settings window
@@ -112,6 +114,8 @@ pub struct App {
     /// that KWin's screenshot API didn't take the capture's screen, to say
     /// once the capture is over
     fallback_note: Option<crate::desktop::notify::Note>,
+    // Drop after the image-job senders above (in particular Recent's thumbnail queue).
+    image_workers: image_workers::ImageWorkers,
 }
 
 impl Painted for Session {
@@ -305,6 +309,7 @@ impl App {
         self.poll_notifications();
         self.poll_editors();
         self.poll_open_dialog();
+        self.poll_opening_image();
         self.poll_clipboard_image();
         self.poll_settings();
         self.poll_recording();
@@ -467,6 +472,12 @@ pub fn layer_namespace() -> String {
 
 /// The connection to the compositor and the event loop around it.
 fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoop<'static, App>), i32> {
+    // A previous process may have been killed without running destructors.
+    if let Ok(dir) = crate::ipc::runtime_dir()
+        && let Err(e) = crate::codec::clean_abandoned_conversions(&dir)
+    {
+        crate::warn!("could not clean abandoned image conversions: {e}");
+    }
     let cfg = config::load();
     theme::use_theme(&cfg.theme);
     let (dpy, queue) = connect().map_err(|e| {
@@ -523,6 +534,7 @@ fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoo
         next_pin: 0,
         editors: Vec::new(),
         next_editor: 0,
+        opening_image: None,
         open_dialog: None,
         settings: None,
         recording: None,
@@ -534,6 +546,7 @@ fn setup(started: Instant, output_file: Option<String>) -> Result<(App, EventLoo
         countdown: None,
         clipboard_image: None,
         fallback_note: None,
+        image_workers: Default::default(),
     };
     match queue {
         Some(mut queue) => {
