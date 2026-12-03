@@ -170,7 +170,7 @@ Pausing and GIFs also need `ffmpeg`. The recorders are programs of their own: no
 
 ### Copying text from the screen
 
-The **copy text** tool (<kbd>O</kbd>, beside capture and record on the toolbar; **Copy text from screen** in the tray menu and as a shortcut; `flatshot-rs --ocr`) reads the text in an area: drag over it, click a window, or press <kbd>Enter</kbd> for the whole monitor. The text is copied, printed on stdout, and shown in a notification. It reads the screen as it is, without your drawings or the pointer: drawings made before choosing the tool are out of sight while it's chosen, and come back with any other tool.
+The **copy text** tool (<kbd>O</kbd>, beside capture and record on the toolbar; **Copy text from screen** in the tray menu and as a shortcut; `flatshot-rs --copy-text`) reads the text in an area: drag over it, click a window, or press <kbd>Enter</kbd> for the whole monitor. The text is copied to the clipboard. The desktop launcher and tray copy text without printing its contents. Notifications show a status by default. To include the contents, enable **Preview copied text in notifications** in Settings. For scripts, `flatshot-rs --ocr` prints recognized text in the invoking process, even while the tray is running. Add `--no-copy` to leave the clipboard unchanged. Use `flatshot-rs --print-text` to print text copied from a detected code during a one-off capture. It reads the screen as it is, without your drawings or the pointer: drawings made before choosing the tool are out of sight while it's chosen, and come back with any other tool.
 
 The reading is done by [Tesseract](https://github.com/tesseract-ocr/tesseract) (install `tesseract` and its English data: `tesseract-ocr-eng` on Debian and Ubuntu, `tesseract-data-eng` on Arch, `tesseract-langpack-eng` on Fedora). It runs only while an area is read, as a program of its own, so the tool costs nothing the rest of the time. Before it reads, the area is made grey, light text on a dark theme is turned dark on light, and small text is enlarged to the size Tesseract reads best, which on screen text at 100% scale gets nearly every character right. Other languages: Settings → Capture → Copying text (Tesseract's codes, such as `eng+deu`, each with its language data installed).
 
@@ -184,7 +184,8 @@ flatshot-rs -d 3                 after 3 seconds, counted down on screen
 flatshot-rs -o file.png          save there ("-" writes PNG to stdout)
 flatshot-rs --no-copy --no-save  just print the path / don't keep a file
 flatshot-rs --record             record an area (stops the recording in progress)
-flatshot-rs --ocr                copy the text in an area (needs tesseract)
+flatshot-rs --copy-text          copy text without printing it (needs tesseract)
+flatshot-rs --ocr --no-copy      print recognized text without changing the clipboard
 flatshot-rs -i picture.png       annotate a picture
 flatshot-rs --from-clipboard     annotate the picture on the clipboard (Save asks where)
 flatshot-rs --settings           the settings window

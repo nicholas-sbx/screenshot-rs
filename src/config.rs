@@ -45,6 +45,7 @@ pub struct Config {
     /// image | path | none
     pub clipboard: String,
     pub notify: bool,
+    pub text_notification_previews: bool,
     /// none | image | folder
     pub open_after: String,
     /// shell command; {path} stands for the file (see deliver::command_line)
@@ -174,6 +175,10 @@ fn one_of(value: Option<String>, allowed: &[&str], default: &str) -> String {
 }
 
 impl Config {
+    pub fn text_notification_body(&self, text: &str) -> String {
+        if self.text_notification_previews { crate::util::elide(&crate::util::displayable(text), 300) } else { String::new() }
+    }
+
     /// Settings from a parsed config file, with the same clean-up the Python
     /// version did on load.
     pub fn from_map(data: &Map<String, Value>) -> Config {
@@ -231,6 +236,7 @@ impl Config {
             quality: i("quality", 90).clamp(1, 100),
             clipboard,
             notify: b("notify", true),
+            text_notification_previews: b("text_notification_previews", false),
             open_after: one_of(get_str(data, "open_after"), OPEN_AFTER, "none"),
             run_command: s("run_command", ""),
             sound: b("sound", false),
@@ -290,6 +296,7 @@ impl Config {
         put("quality", self.quality.into());
         put("clipboard", self.clipboard.clone().into());
         put("notify", self.notify.into());
+        put("text_notification_previews", self.text_notification_previews.into());
         put("open_after", self.open_after.clone().into());
         put("run_command", self.run_command.clone().into());
         put("sound", self.sound.into());
@@ -646,6 +653,14 @@ mod tests {
         assert!(c.notify);
         assert_eq!(c.theme, "nord");
         assert_eq!(c.dim_opacity, 40);
+    }
+
+    #[test]
+    fn text_notification_previews_require_opt_in() {
+        assert_eq!(Config::default().text_notification_body("private text"), "");
+        let enabled = cfg(json!({"text_notification_previews": true}));
+        assert_eq!(enabled.text_notification_body("first\nsecond"), "first second");
+        assert_eq!(enabled.to_map()["text_notification_previews"], true);
     }
 
     #[test]
