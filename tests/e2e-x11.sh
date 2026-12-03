@@ -221,6 +221,21 @@ FAKE_KDE_PRESS="screen@1500" FAKE_KDE_MENU="Capture last region@2500" $EX/fake_k
 sleep 0.4
 $BIN --tray -v > "$work/tray.log" 2>&1 &
 sleep 3.5
+# Wait for the simulated panel click and Flatshot's own confirmation window.
+for _ in \$(seq 100); do
+    grep -q 'tray: clicked Capture last region: true' "$work/kde.log" && grep -q 'painted' "$work/tray.log" && break
+    sleep 0.1
+done
+if grep -q 'tray: clicked Capture last region: true' "$work/kde.log" && grep -q 'painted' "$work/tray.log" && ! grep -q 'rect capture: saved' "$work/tray.log"; then
+    $EX/xinject click 20 50
+    for _ in \$(seq 50); do
+        if grep -q 'rect capture: saved' "$work/tray.log"; then
+            echo 'confirmed panel capture' >> "$work/tray-test.log"
+            break
+        fi
+        sleep 0.1
+    done
+fi
 $BIN -r 100x50+0+0 > "$work/forwarded.log" 2>&1; echo "forwarded \$?" >> "$work/tray-test.log"
 sleep 1
 $BIN --quit; echo "quit \$?" >> "$work/tray-test.log"
@@ -234,6 +249,7 @@ dbus-run-session -- "$work/tray.sh" 2>/dev/null
 after=$(ls "$shots" | wc -l)
 grep -q "tray: registered" "$work/kde.log" && pass "tray icon registered" || fail "no tray icon"
 grep -q "shortcut screen pressed" "$work/tray.log" && pass "shortcut heard" || fail "shortcut not heard"
+grep -q 'confirmed panel capture' "$work/tray-test.log" && pass "panel capture requires confirmation" || fail "panel confirmation did not gate capture"
 grep -q "command: rect:100x50+0+0" "$work/tray.log" && pass "command forwarded" || fail "command not forwarded"
 [ $((after - before)) -ge 3 ] && pass "tray captures saved ($((after - before)))" || fail "tray saved $((after - before)) captures"
 grep -q "quit 0" "$work/tray-test.log" && grep -q "gone" "$work/tray-test.log" && pass "tray quits" || fail "tray didn't quit"
