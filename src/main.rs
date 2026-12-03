@@ -29,10 +29,15 @@ fn main() -> std::process::ExitCode {
                 flatshot::app::replace_older_tray();
             }
             // A tray app running takes it (it's ready, and owns the shortcuts).
-            if let Some(command) = args.forwardable()
-                && flatshot::ipc::send(&command)
-            {
-                return std::process::ExitCode::SUCCESS;
+            if let Some(command) = args.forwardable() {
+                match flatshot::ipc::forward(&command) {
+                    Ok(true) => return std::process::ExitCode::SUCCESS,
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("flatshot-rs: {e}; not running the command locally");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                }
             }
             if args.quit {
                 return std::process::ExitCode::SUCCESS;

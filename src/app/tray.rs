@@ -249,13 +249,9 @@ impl App {
             }
         };
         let source = Generic::new(fd, Interest::READ, PollMode::Level);
-        let inserted = self.loop_handle.insert_source(source, |_, _, app: &mut App| {
-            let commands = app.tray.ipc.as_ref().map(|s| s.accept(&status)).unwrap_or_default();
-            for c in commands {
-                app.command(&c);
-            }
-            Ok(PostAction::Continue)
-        });
+        // Listener readiness wakes the tray. The loop below advances clients
+        // once per dispatch, including connections with only a partial line.
+        let inserted = self.loop_handle.insert_source(source, |_, _, _: &mut App| Ok(PostAction::Continue));
         if inserted.is_err() {
             return false;
         }
@@ -711,10 +707,14 @@ pub fn run_tray(_args: &Args) -> i32 {
     // (nothing big is kept between captures)
     crate::mem::trim();
     while app.exit.is_none() {
-        let timeout = app.timeout();
+        let timeout = app.timeout().into_iter().chain(app.tray.ipc.as_ref().and_then(ipc::Server::next_poll)).min();
         if let Err(e) = event_loop.dispatch(timeout, &mut app) {
             crate::warn!("event loop: {e}");
             return 2;
+        }
+        let commands = app.tray.ipc.as_mut().map(|s| s.accept(&status)).unwrap_or_default();
+        for command in commands {
+            app.command(&command);
         }
         app.after_dispatch();
     }
