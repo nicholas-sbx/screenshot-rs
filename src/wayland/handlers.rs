@@ -23,7 +23,7 @@ use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
-use crate::app::{App, Input};
+use crate::app::{App, Input, TouchPhase};
 use crate::keys::KeyPress;
 use crate::keyseq;
 
@@ -195,6 +195,7 @@ impl SeatHandler for App {
                 }
             }
             Capability::Touch => {
+                self.cancel_touch();
                 if let Some(t) = self.wl().touch.take() {
                     t.release();
                 }
@@ -327,6 +328,23 @@ impl PointerHandler for App {
     }
 }
 
+impl App {
+    fn touch_button_on(&mut self, surface: &wayland_client::backend::ObjectId, phase: TouchPhase, at: (f64, f64)) {
+        if let Some(owner) = self.wl().owner_of(surface) {
+            self.touch_button(owner, phase, at);
+        }
+    }
+
+    fn cancel_touch(&mut self) {
+        let wl = self.wl();
+        let primary = wl.primary_touch.take().and_then(|id| wl.touches.remove(&id));
+        wl.touches.clear();
+        if let Some((surface, at)) = primary {
+            self.touch_button_on(&surface, TouchPhase::Cancel, at);
+        }
+    }
+}
+
 impl TouchHandler for App {
     fn down(
         &mut self,
@@ -346,25 +364,27 @@ impl TouchHandler for App {
             return;
         }
         self.wl().touches.insert(id, (surface.id(), position));
+        self.wl().primary_touch = Some(id);
         self.input_on(&surface.id(), Input::Motion(position, true));
-        self.input_on(&surface.id(), Input::Button(smithay_client_toolkit::seat::pointer::BTN_LEFT, true, position));
+        self.touch_button_on(&surface.id(), TouchPhase::Down, position);
     }
 
     fn up(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, serial: u32, _: u32, id: i32) {
         self.wl().serial = serial;
-        let first = self.wl().touches.len() == 1;
+        let first = self.wl().primary_touch == Some(id);
         if let Some((surface, at)) = self.wl().touches.remove(&id)
             && first
         {
-            self.input_on(&surface, Input::Button(smithay_client_toolkit::seat::pointer::BTN_LEFT, false, at));
+            self.wl().primary_touch = None;
+            self.touch_button_on(&surface, TouchPhase::Up, at);
         }
     }
 
     fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: u32, id: i32, position: (f64, f64)) {
-        let single = self.wl().touches.len() == 1;
+        let primary = self.wl().primary_touch == Some(id);
         if let Some(t) = self.wl().touches.get_mut(&id) {
             t.1 = position;
-            if single {
+            if primary {
                 let surface = t.0.clone();
                 self.input_on(&surface, Input::Motion(position, true));
             }
@@ -376,10 +396,7 @@ impl TouchHandler for App {
     fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
 
     fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
-        let first = self.wl().touches.drain().next();
-        if let Some((_, (surface, at))) = first {
-            self.input_on(&surface, Input::Button(smithay_client_toolkit::seat::pointer::BTN_LEFT, false, at));
-        }
+        self.cancel_touch();
     }
 }
 

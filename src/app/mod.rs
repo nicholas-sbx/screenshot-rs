@@ -52,6 +52,27 @@ pub enum Input {
     Modifiers(i32),
 }
 
+/// Keep a compositor-cancelled touch distinct from a completed tap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Up,
+    Cancel,
+}
+
+impl TouchPhase {
+    fn button(self, at: (f64, f64)) -> Input {
+        Input::Button(0x110, self == Self::Down, at)
+    }
+
+    fn menu_input(self, at: (f64, f64)) -> Input {
+        match self {
+            Self::Cancel => Input::Leave,
+            other => other.button(at),
+        }
+    }
+}
+
 pub struct App {
     pub dpy: Display,
     pub loop_handle: LoopHandle<'static, App>,
@@ -132,6 +153,15 @@ impl App {
         match &mut self.dpy {
             Display::Wayland(w) => w,
             Display::X11(_) => unreachable!("a Wayland event on X11"),
+        }
+    }
+
+    pub fn touch_button(&mut self, owner: Owner, phase: TouchPhase, at: (f64, f64)) {
+        if owner == Owner::Menu(TRAY_MENU) {
+            self.tray_menu_touch_input(phase.menu_input(at));
+        } else {
+            // Other controls retain their usual button/drag cleanup.
+            self.input(Some(owner), phase.button(at));
         }
     }
 

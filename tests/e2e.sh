@@ -24,7 +24,7 @@ cat > "$XDG_CONFIG_HOME/flatshot-rs/config.json" <<JSON
 {"save_dir": "$shots", "notify": true, "clipboard": "image", "scan_codes": true,
  "record_dir": "$work/videos", "record_countdown": 0, "portal_shortcuts": true}
 JSON
-printf 'output HEADLESS-1 resolution 1600x1000 scale 1\nseat seat0 fallback true\nfor_window [title="^Confirm Flatshot RS tray action$"] floating enable, border none, move position 300 220\n' > "$work/sway.conf"
+printf 'output HEADLESS-1 resolution 1600x1000 scale 1\nseat seat0 fallback true\nfor_window [title="^Confirm Flatshot RS tray action$"] fullscreen enable, border none\n' > "$work/sway.conf"
 
 failures=0
 fail() { echo "FAIL: $*"; failures=$((failures + 1)); }
@@ -508,7 +508,8 @@ for _ in \$(seq 100); do
     sleep 0.1
 done
 if grep -q 'tray: clicked Capture last region: true' "$work/kde.log" && grep -q 'painted' "$work/tray.log" && ! grep -q 'rect capture: saved' "$work/tray.log"; then
-    $EX/inject click 320 270
+    # Fullscreen is 1600x1000. The two 30px rows are centered, not stretched.
+    $EX/inject click 800 515
     for _ in \$(seq 50); do
         if grep -q 'rect capture: saved' "$work/tray.log"; then
             echo 'confirmed panel capture' >> "$work/tray-test.log"
