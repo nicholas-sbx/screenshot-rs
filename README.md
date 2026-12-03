@@ -46,21 +46,31 @@ Each release has packages for Debian/Ubuntu (`.deb`), Fedora/openSUSE (`.rpm`) a
 
 ### Arch: pacman repository
 
-Obtain the full signing-key fingerprint from the maintainer through an independently trusted channel. Download the public key from the signed feed and display its primary fingerprint:
+**Already subscribed with `SigLevel = Optional TrustAll`?** Before running another upgrade, disable the entire existing `[flatshot-rs]` block (including its `SigLevel` and `Server` lines) in `/etc/pacman.conf` or its included file. Leave it disabled until the signed feed is available and you have verified the signing key. You can still upgrade from your other repositories.
 
-```sh
-curl -fLO https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman/flatshot-rs-signing-key.asc
-gpg --show-keys --fingerprint flatshot-rs-signing-key.asc
+Obtain the **full primary-key fingerprint** directly from the maintainer using a channel you already trust independently of this GitHub account (for example, a message signed by a key you previously verified). The downloaded key, a fingerprint displayed by GnuPG for that download, and a fingerprint on the same release page are **not** independent confirmation. If you cannot get an authenticated fingerprint, stop here.
+
+In **Bash**, replace the placeholder below with that fingerprint, without spaces. This checks that the download contains exactly one public certificate and that its primary fingerprint matches, before letting pacman import it. Pacman's local trust in that key applies system-wide, not just to this repository.
+
+```bash
+(
+  set -euo pipefail
+  expected='PASTE_FULL_VERIFIED_PRIMARY_FINGERPRINT'
+  [[ "$expected" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || { echo "Need a full fingerprint" >&2; exit 1; }
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl -fL -o "$tmp/key.asc" https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman/flatshot-rs-signing-key.asc
+  actual=$(gpg --homedir "$tmp" --batch --with-colons --show-keys "$tmp/key.asc" |
+    awk -F: '$1=="pub" {pub++} $1=="sec" {secret++} $1=="fpr" && !first {first=$10}
+             END {if (pub!=1 || secret || !first) exit 1; print first}') ||
+    { echo "Expected exactly one public certificate" >&2; exit 1; }
+  [[ "$actual" == "${expected^^}" ]] || { echo "Primary fingerprint mismatch" >&2; exit 1; }
+  sudo pacman-key --add "$tmp/key.asc"
+  sudo pacman-key --lsign-key "$actual"
+)
 ```
 
-After the full primary fingerprint matches, import the public key and locally sign the verified fingerprint in pacman's keyring. Replace the placeholder with the fingerprint you verified.
-
-```sh
-sudo pacman-key --add flatshot-rs-signing-key.asc
-sudo pacman-key --lsign-key FULL_VERIFIED_PRIMARY_FINGERPRINT
-```
-
-Add the following block to `/etc/pacman.conf`. **Existing subscribers** should edit their existing `[flatshot-rs]` block and replace `SigLevel = Optional TrustAll` with the setting below before their next upgrade. An installation configured this way requires the first signed feed to be available.
+Only after that succeeds, add this block to `/etc/pacman.conf`, or replace the disabled block in place (do not leave a second legacy entry):
 
 ```ini
 [flatshot-rs]
@@ -68,9 +78,15 @@ SigLevel = Required TrustedOnly
 Server = https://github.com/nicholas-sbx/screenshot-rs/releases/download/pacman
 ```
 
-Install with `sudo pacman -Syu flatshot-rs`. Future full system upgrades pick up new versions. To remove it, delete the `[flatshot-rs]` block and run `sudo pacman -R flatshot-rs`.
+For the first install or migration, run `sudo pacman -Syyu flatshot-rs`. This forces a fresh signed database and explicitly installs the signed package even if that version was already installed. It does not retroactively verify an earlier installation. Afterwards, use normal full upgrades (`sudo pacman -Syu`).
 
-**Maintainers.** Before the next version bump, configure the Actions secret `PACMAN_GPG_KEY` with the ASCII-armored private signing key (a signing subkey with its public primary certificate is sufficient). The key must support unattended signing. Set the Actions variable `PACMAN_GPG_FINGERPRINT` to its full primary fingerprint and publish that fingerprint through an independent trusted channel. The workflow verifies the signed repository with pacman before publishing a release. Non-release builds test this path with a disposable CI key.
+If the database or signature is missing, mismatched or untrusted, **do not lower SigLevel or sign an unfamiliar key**. The feed's assets are replaced separately. Retry `sudo pacman -Syyu flatshot-rs` once the maintainer confirms the update is complete. To upgrade the rest of the system meanwhile, disable only the entire Flatshot block.
+
+To unsubscribe, remove the block and, to uninstall the app, run `sudo pacman -R flatshot-rs`. If you verified this was a dedicated Flatshot key and no other repository or package you use needs it, remove it with `sudo pacman-key --delete FULL_VERIFIED_PRIMARY_FINGERPRINT` (substitute the same verified fingerprint). Otherwise leave it in the keyring.
+
+**Maintainers.** Before the first signed release, configure the Actions secret `PACMAN_GPG_KEY` with the ASCII-armored private signing key (a signing subkey with its public primary certificate is sufficient). The key must support unattended signing. Set the Actions variable `PACMAN_GPG_FINGERPRINT` to its full primary fingerprint **and distribute that fingerprint over an independently authenticated channel before asking subscribers to trust the feed**. The variable is a check on the publishing job, not a trust anchor for users.
+
+GitHub Release asset replacement is not atomic. If publishing the fixed `pacman` release fails after the versioned release succeeds, rerun the failed `pacman-repo` job from the **same workflow run** while its verified `signed-pacman-repository` artifact is available. A new dispatch won't repair an already tagged version. If that artifact is unavailable, publish a new signed version through the normal workflow. Never mix assets from different runs. Before announcing recovery, refresh and install from the published URL using the strict configuration above on a clean test system.
 
 ### From source
 

@@ -230,6 +230,10 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@v4
+        if: needs.version.outputs.release != 'true'
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: packages
@@ -275,6 +279,9 @@ jobs:
             cp "$file.tar.gz" "$file"
             cp "$file.tar.gz.sig" "$file.sig"
           done
+          if [[ "$RELEASE" != true ]]; then
+            bash "$GITHUB_WORKSPACE/tests/pacman-signatures.sh" "$PWD" "$key"
+          fi
           echo "Package signing fingerprint: $key" >> "$GITHUB_STEP_SUMMARY"
           echo "PACMAN_SIGNER=$key" >> "$GITHUB_ENV"
       - name: Install through pacman with mandatory trusted signatures
@@ -343,5 +350,5 @@ jobs:
           body: |
             The Flatshot RS Arch repository signs its database and packages.
             Follow the [key verification and installation instructions](https://github.com/${{ github.repository }}/blob/v${{ needs.version.outputs.version }}/README.md#arch-pacman-repository).
-            Existing subscribers must import the verified key and update their SigLevel before upgrading.
+            Existing subscribers: disable the old Optional TrustAll entry before your next upgrade. Re-enable it with Required TrustedOnly only after independently verifying the full primary fingerprint.
           files: repo/*
