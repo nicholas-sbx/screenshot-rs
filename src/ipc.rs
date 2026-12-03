@@ -216,7 +216,7 @@ impl<S: Read + Write> Client<S> {
             };
             let newline = chunk[..count].iter().position(|b| *b == b'\n');
             let end = newline.unwrap_or(count);
-            if self.line.len() + end >= MAX_LINE + session.0.len() + 1 {
+            if self.line.len() + end > MAX_LINE + session.0.len() {
                 return false;
             }
             self.line.extend_from_slice(&chunk[..end]);
