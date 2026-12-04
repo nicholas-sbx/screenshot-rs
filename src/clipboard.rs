@@ -41,17 +41,24 @@ pub struct Slot {
 enum SlotState {
     #[default]
     Coming,
-    Ready(Arc<Vec<u8>>),
+    Ready {
+        data: Arc<Vec<u8>>,
+        _file: Option<Arc<std::fs::File>>,
+    },
     Gone,
 }
 
 impl Slot {
     pub fn ready(data: Arc<Vec<u8>>) -> Arc<Slot> {
-        Arc::new(Slot { state: Mutex::new(SlotState::Ready(data)), changed: Condvar::new() })
+        Arc::new(Slot { state: Mutex::new(SlotState::Ready { data, _file: None }), changed: Condvar::new() })
     }
 
     pub fn fill(&self, data: Arc<Vec<u8>>) {
-        self.set(SlotState::Ready(data));
+        self.fill_with_file(data, None);
+    }
+
+    pub(crate) fn fill_with_file(&self, data: Arc<Vec<u8>>, file: Option<Arc<std::fs::File>>) {
+        self.set(SlotState::Ready { data, _file: file });
     }
 
     /// Nothing will come (whoever is waiting gets nothing).
@@ -71,7 +78,7 @@ impl Slot {
         let guard = self.state.lock().ok()?;
         let (guard, _) = self.changed.wait_timeout_while(guard, WAIT_FOR_DATA, |s| matches!(s, SlotState::Coming)).ok()?;
         match &*guard {
-            SlotState::Ready(d) => Some(d.clone()),
+            SlotState::Ready { data, .. } => Some(data.clone()),
             _ => None,
         }
     }
@@ -84,7 +91,7 @@ impl Slot {
     /// The data, if it's there now.
     pub fn get(&self) -> Option<Arc<Vec<u8>>> {
         match &*self.state.lock().ok()? {
-            SlotState::Ready(d) => Some(d.clone()),
+            SlotState::Ready { data, .. } => Some(data.clone()),
             _ => None,
         }
     }

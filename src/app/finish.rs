@@ -142,9 +142,9 @@ impl App {
 
     /// Put `data` (as `mimes`) on the clipboard: into the claimed `slot`,
     /// else handed to wl-copy, else owned now (with data-control).
-    fn fill_clipboard(&mut self, mimes: Vec<String>, data: Arc<Vec<u8>>, slot: Option<Arc<Slot>>) -> bool {
+    fn fill_clipboard(&mut self, mimes: Vec<String>, data: Arc<Vec<u8>>, slot: Option<Arc<Slot>>, file: Option<Arc<std::fs::File>>) -> bool {
         if let Some(slot) = slot {
-            slot.fill(data);
+            slot.fill_with_file(data, file);
             return true;
         }
         if self.hand_off()
@@ -152,11 +152,13 @@ impl App {
         {
             return deliver::hand_to(helper, &mimes[0], &data);
         }
-        self.dpy.offer(mimes, Slot::ready(data))
+        let slot = Arc::new(Slot::default());
+        slot.fill_with_file(data, file);
+        self.dpy.offer(mimes, slot)
     }
 
     pub(super) fn copy_text(&mut self, text: &str, slot: Option<Arc<Slot>>) -> bool {
-        self.fill_clipboard(text_mimes(), Arc::new(text.as_bytes().to_vec()), slot)
+        self.fill_clipboard(text_mimes(), Arc::new(text.as_bytes().to_vec()), slot, None)
     }
 
     /// Text copied while a session goes on (a code's text from the picker...).
@@ -218,7 +220,8 @@ impl App {
         }
         let copied = match result.clip.clone() {
             Some((mimes, data)) => {
-                let ok = self.fill_clipboard(mimes, data, slot);
+                let file = if self.cfg.clipboard == "path" { result.temporary.clone() } else { None };
+                let ok = self.fill_clipboard(mimes, data, slot, file);
                 self.clock.step(if ok { "copied" } else { "not copied" }, "");
                 ok
             }
@@ -278,7 +281,8 @@ impl App {
                 let buttons = [("default", "Open"), ("open", "Open"), ("folder", "Show in folder"), ("annotate", "Annotate"), ("pin", "Pin")];
                 note.actions = buttons.iter().filter(|(k, _)| result.saved || *k != "folder").map(|(k, l)| (k.to_string(), l.to_string())).collect();
                 let layout = self.dpy.monitors().into_iter().map(|m| (m.name, m.rect, m.scale as f64)).collect();
-                target = Some(NoteTarget { path, at, layout });
+                let temporary = result.temporary.map(|lease| (std::time::Instant::now() + crate::temporary::LIFETIME, lease));
+                target = Some(NoteTarget { path, at, layout, temporary });
             }
             self.notify_with(note, target);
             self.clock.step("notified", "");

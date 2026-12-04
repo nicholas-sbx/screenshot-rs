@@ -36,6 +36,7 @@ pub mod scanner;
 pub mod selftest;
 pub mod signals;
 pub mod template;
+pub mod temporary;
 pub mod timing;
 pub mod ui;
 pub mod util;

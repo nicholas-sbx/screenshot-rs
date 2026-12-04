@@ -19,6 +19,7 @@ pub struct Delivery {
     pub path: Option<PathBuf>,
     /// the file is in the screenshot folder (not a temporary one)
     pub saved: bool,
+    pub(crate) temporary: Option<Arc<std::fs::File>>,
     pub size: (u32, u32),
     /// for the clipboard: (types, data)
     pub clip: Option<(Vec<String>, Arc<Vec<u8>>)>,
@@ -50,7 +51,8 @@ pub fn deliver(image: &Image, cfg: &Config, explicit: Option<&str>, shot: &Shot,
         // The path on the clipboard, opening it or a command need a file
         // even when none is kept.
         let bytes = codec::encode_png(image, false)?;
-        let path = write_unique(&temp_path()?, &bytes)?;
+        let (path, file) = crate::temporary::write(&bytes).map_err(|e| format!("temporary capture: {e}"))?;
+        result.temporary = Some(Arc::new(file));
         clock.step("written to a temporary file", "");
         png = Some(Arc::new(bytes));
         result.path = Some(path);
@@ -156,14 +158,6 @@ pub fn write_unique(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         }
     }
     Err(format!("no free file name next to {}", path.display()))
-}
-
-/// A file for a capture that isn't kept, in our private folder.
-fn temp_path() -> Result<PathBuf, String> {
-    let dir = crate::ipc::runtime_dir().map_err(|e| e.to_string())?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let name = template::strftime("Screenshot_%Y-%m-%d_%H-%M-%S", now.as_secs() as libc::time_t, now.subsec_micros());
-    Ok(dir.join(format!("{name}.png")))
 }
 
 fn human_size(n: usize) -> String {

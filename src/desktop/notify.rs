@@ -240,8 +240,6 @@ enum Job {
 /// buttons reported back.
 pub struct Notifier {
     jobs: mpsc::Sender<Job>,
-    /// notification id → token of the notifications with buttons
-    ids: Arc<Mutex<HashMap<u32, u64>>>,
     listening: bool,
     next_token: u64,
 }
@@ -251,9 +249,8 @@ impl Notifier {
     pub fn start(wake: Waker) -> (Notifier, mpsc::Receiver<NoteEvent>) {
         let (events_tx, events) = mpsc::channel();
         let ids: Arc<Mutex<HashMap<u32, u64>>> = Arc::default();
-        let listening = listen(ids.clone(), events_tx, wake);
+        let listening = listen(ids.clone(), events_tx.clone(), wake.clone());
         let (jobs, rx) = mpsc::channel::<Job>();
-        let worker_ids = ids.clone();
         let _ = std::thread::Builder::new().name("flatshot-notify".into()).spawn(move || {
             for job in rx {
                 let (note, token) = match job {
@@ -264,19 +261,15 @@ impl Notifier {
                     }
                 };
                 let id = send_now(&note, token.is_some());
-                if let (Some(id), Some(token)) = (id, token)
-                    && let Ok(mut ids) = worker_ids.lock()
-                {
-                    if ids.len() >= MAX_REMEMBERED
-                        && let Some(oldest) = ids.iter().min_by_key(|(_, t)| **t).map(|(i, _)| *i)
-                    {
-                        ids.remove(&oldest);
-                    }
-                    ids.insert(id, token);
+                if let Some(token) = token {
+                    register(&ids, id, token, |old| {
+                        let _ = events_tx.send(NoteEvent::Closed(old));
+                        wake();
+                    });
                 }
             }
         });
-        (Notifier { jobs, ids, listening, next_token: 1 }, events)
+        (Notifier { jobs, listening, next_token: 1 }, events)
     }
 
     /// Can a notification's buttons be used?
@@ -294,7 +287,7 @@ impl Notifier {
         if token.is_none() {
             note.actions.clear();
         }
-        let _ = self.jobs.send(Job::Send(note, token));
+        self.jobs.send(Job::Send(note, token)).ok()?;
         token
     }
 
@@ -306,10 +299,25 @@ impl Notifier {
             let _ = rx.recv_timeout(limit);
         }
     }
+}
 
-    /// The tokens still remembered (the others' buttons do nothing now).
-    pub fn live_tokens(&self) -> Vec<u64> {
-        self.ids.lock().map(|ids| ids.values().copied().collect()).unwrap_or_default()
+/// Only a real, actionable notification keeps its target. A disabled popup,
+/// failed send or fallback has no ID. Reuse and eviction retire old IDs too.
+fn register(ids: &Mutex<HashMap<u32, u64>>, id: Option<u32>, token: u64, mut retire: impl FnMut(u64)) {
+    let (Some(id), Ok(mut ids)) = (id.filter(|id| *id != 0), ids.lock()) else {
+        retire(token);
+        return;
+    };
+    let replaced = ids.insert(id, token);
+    let evicted = if ids.len() > MAX_REMEMBERED {
+        let oldest = ids.iter().min_by_key(|(_, t)| **t).map(|(id, _)| *id);
+        oldest.and_then(|id| ids.remove(&id))
+    } else {
+        None
+    };
+    drop(ids);
+    for old in replaced.into_iter().chain(evicted) {
+        retire(old);
     }
 }
 
@@ -361,6 +369,26 @@ mod tests {
         assert!(!settings_from(&[NOTIFYRC, user], "failed").popup);
         assert!(settings_from(&[NOTIFYRC, user], "copied").popup);
         assert!(settings_from(&[""], "unknown").popup);
+    }
+
+    #[test]
+    fn only_actionable_notifications_keep_targets() {
+        let ids = Mutex::default();
+        let mut retired = Vec::new();
+        for (id, token) in [(None, 1), (Some(4), 2), (Some(4), 3)] {
+            register(&ids, id, token, |t| retired.push(t));
+        }
+        assert_eq!(retired, [1, 2]);
+        assert_eq!(*ids.lock().unwrap(), HashMap::from([(4, 3)]));
+        for i in 0..MAX_REMEMBERED as u32 {
+            register(&ids, Some(i + 5), u64::from(i + 4), |t| retired.push(t));
+        }
+        assert_eq!(retired, [1, 2, 3]);
+        let (jobs, rx) = mpsc::channel();
+        drop(rx);
+        let mut notifier = Notifier { jobs, listening: true, next_token: 1 };
+        let note = Note { actions: vec![("open".into(), "Open".into())], ..Default::default() };
+        assert_eq!(notifier.send(note), None);
     }
 
     #[test]

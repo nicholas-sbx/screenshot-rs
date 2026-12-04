@@ -11,6 +11,7 @@ use zbus::OwnedVariant;
 struct FakeServer {
     next: AtomicU32,
     click: Option<String>,
+    fail: bool,
 }
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
@@ -31,7 +32,10 @@ impl FakeServer {
         actions: Vec<String>,
         hints: HashMap<String, OwnedVariant>,
         _expire_timeout: i32,
-    ) -> u32 {
+    ) -> zbus::fdo::Result<u32> {
+        if self.fail {
+            return Err(zbus::fdo::Error::Failed("test notification failure".into()));
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let mut keys: Vec<&String> = hints.keys().collect();
         keys.sort();
@@ -52,10 +56,12 @@ impl FakeServer {
                 println!("clicked {click} on {id}: {r:?}");
             });
         }
-        id
+        Ok(id)
     }
 
-    fn close_notification(&self, _id: u32) {}
+    async fn close_notification(&self, #[zbus(connection)] conn: &zbus::Connection, id: u32) {
+        conn.emit_signal(None::<()>, "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed", &(id, 3u32)).await.unwrap();
+    }
 
     fn get_server_information(&self) -> (String, String, String, String) {
         ("fake".into(), "flatshot".into(), "1".into(), "1.2".into())
@@ -67,7 +73,7 @@ fn main() {
     let _conn = zbus::block_on(
         zbus::connection::Builder::session()
             .name("org.freedesktop.Notifications")
-            .serve_at("/org/freedesktop/Notifications", FakeServer { next: AtomicU32::new(0), click })
+            .serve_at("/org/freedesktop/Notifications", FakeServer { next: AtomicU32::new(0), click, fail: std::env::args().any(|a| a == "--fail") })
             .build(),
     )
     .unwrap();
