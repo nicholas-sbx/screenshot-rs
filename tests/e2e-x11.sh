@@ -238,6 +238,9 @@ grep -q "command: rect:100x50+0+0" "$work/tray.log" && pass "command forwarded" 
 [ $((after - before)) -ge 3 ] && pass "tray captures saved ($((after - before)))" || fail "tray saved $((after - before)) captures"
 grep -q "quit 0" "$work/tray-test.log" && grep -q "gone" "$work/tray-test.log" && pass "tray quits" || fail "tray didn't quit"
 
+# Ordinary path capture, notification Annotate → Save, and expiry on a fresh bus.
+dbus-run-session -- bash tests/temporary-x11.sh && pass "temporary capture lifecycle" || fail "temporary capture lifecycle"
+
 # 10. A panel without the D-Bus tray (stalonetray): the icon goes in it
 # the old way (XEmbed), and its menu is Flatshot's own.
 if command -v stalonetray > /dev/null; then

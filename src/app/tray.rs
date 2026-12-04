@@ -51,8 +51,9 @@ pub enum Event {
 
 /// What a notification's buttons act on.
 pub struct NoteTarget {
-    /// Hold the capture while its notification has live actions.
-    pub _temporary: Option<std::sync::Arc<std::fs::File>>,
+    /// Hold a temporary capture while its buttons work. The deadline also
+    /// covers a desktop restart or a close signal lost during registration.
+    pub temporary: Option<(Instant, std::sync::Arc<std::fs::File>)>,
     pub path: PathBuf,
     /// where it was captured (global logical pixels)
     pub at: Option<IRect>,
@@ -592,8 +593,14 @@ impl App {
         }
     }
 
+    pub(super) fn notification_deadline(&self) -> Option<Instant> {
+        self.tray.targets.values().filter_map(|target| target.temporary.as_ref().map(|(end, _)| *end)).min()
+    }
+
     /// Clicks on our notifications' buttons.
     pub(super) fn poll_notifications(&mut self) {
+        let now = Instant::now();
+        self.tray.targets.retain(|_, t| t.temporary.as_ref().is_none_or(|(end, _)| now < *end));
         let events: Vec<NoteEvent> = match &self.tray.note_events {
             Some(rx) => rx.try_iter().collect(),
             None => return,
@@ -624,13 +631,10 @@ impl App {
 
     /// Remember what a notification's buttons act on.
     pub(super) fn remember_target(&mut self, token: u64, target: NoteTarget) {
-        if self.tray.targets.len() >= MAX_TARGETS {
-            let live = self.tray.notifier.as_ref().map(|n| n.live_tokens()).unwrap_or_default();
-            self.tray.targets.retain(|t, _| live.contains(t));
-            while self.tray.targets.len() >= MAX_TARGETS {
-                let Some(oldest) = self.tray.targets.keys().min().copied() else { break };
-                self.tray.targets.remove(&oldest);
-            }
+        if self.tray.targets.len() >= MAX_TARGETS
+            && let Some(oldest) = self.tray.targets.keys().min().copied()
+        {
+            self.tray.targets.remove(&oldest);
         }
         self.tray.targets.insert(token, target);
     }

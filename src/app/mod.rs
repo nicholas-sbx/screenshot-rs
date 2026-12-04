@@ -271,6 +271,7 @@ impl App {
             self.hold_until,
             taken,
             self.editors_deadline(),
+            self.notification_deadline(),
             settings,
             self.recent_deadline(),
             self.countdown_deadline(),

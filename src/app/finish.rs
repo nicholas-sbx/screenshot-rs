@@ -281,7 +281,8 @@ impl App {
                 let buttons = [("default", "Open"), ("open", "Open"), ("folder", "Show in folder"), ("annotate", "Annotate"), ("pin", "Pin")];
                 note.actions = buttons.iter().filter(|(k, _)| result.saved || *k != "folder").map(|(k, l)| (k.to_string(), l.to_string())).collect();
                 let layout = self.dpy.monitors().into_iter().map(|m| (m.name, m.rect, m.scale as f64)).collect();
-                target = Some(NoteTarget { path, at, layout, _temporary: result.temporary });
+                let temporary = result.temporary.map(|lease| (std::time::Instant::now() + crate::temporary::LIFETIME, lease));
+                target = Some(NoteTarget { path, at, layout, temporary });
             }
             self.notify_with(note, target);
             self.clock.step("notified", "");
