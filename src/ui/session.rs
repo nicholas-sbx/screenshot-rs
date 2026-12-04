@@ -2609,8 +2609,8 @@ impl Session {
                 if let Some(t) = shape.as_text_mut()
                     && t.contains(local, size)
                 {
-                    let i = t.index_at(local, size);
-                    t.edit.place(i, mods & keyseq::SHIFT != 0);
+                    let hit = t.caret_at(local, size);
+                    t.edit.place_caret(hit, mods & keyseq::SHIFT != 0);
                     self.overlays[o].text_drag = Some((pos, t.pos));
                     return;
                 }
@@ -2645,8 +2645,8 @@ impl Session {
                     let Some(mut s) = copy_for_editing(&self.overlays[k].annotations[i], i) else { return };
                     let size = s.size;
                     if let Some(t) = s.as_text_mut() {
-                        let at = t.index_at(local, size);
-                        t.edit.place(at, false);
+                        let hit = t.caret_at(local, size);
+                        t.edit.place_caret(hit, false);
                         self.overlays[o].text_drag = Some((pos, t.pos));
                     }
                     (k, s)
@@ -2733,8 +2733,8 @@ impl Session {
             if let Some((_, shape)) = &mut self.st.text_edit {
                 let size = shape.size;
                 if let Some(t) = shape.as_text_mut() {
-                    let i = t.index_at(local, size);
-                    t.edit.place(i, true);
+                    let hit = t.caret_at(local, size);
+                    t.edit.place_caret(hit, true);
                 }
             }
         } else if let Some(active) = &mut ov.active {
