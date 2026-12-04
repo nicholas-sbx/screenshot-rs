@@ -153,7 +153,11 @@ pub fn spawn_detached(argv: &[&OsStr], env: &[(&str, &OsStr)]) -> bool {
             });
             true
         }
-        Err(_) => false,
+        Err(e) => {
+            // Arguments and environment may contain capture paths or user commands.
+            warn!("could not start detached helper: {e} (see flatshot-rs --diagnose)");
+            false
+        }
     }
 }
 
