@@ -13,7 +13,7 @@ use crate::render::Painter;
 use crate::render::paint::{Align, Pen, polygon, rounded_rect_path};
 use crate::render::text::{self, BOLD};
 use crate::render::theme::{self, Color, OUTLINE_DARK, OUTLINE_LIGHT, SIZES};
-use crate::ui::textedit::{KeyResult, Measure, TextEdit};
+use crate::ui::textedit::{Caret, KeyResult, Measure, TextEdit};
 
 /// How the keys held while drawing change a shape: Shift squares it (or
 /// snaps a line to 45°), Ctrl draws it out from its middle, Alt moves it
@@ -315,7 +315,7 @@ impl Shape {
 
     pub fn text(pos: Point, color: Color, size: usize, style: TextStyle) -> Shape {
         Shape {
-            kind: Kind::Text(TextShape { pos, edit: TextEdit::default(), editing: true, style, original: None }),
+            kind: Kind::Text(TextShape { pos, edit: TextEdit::annotation(""), editing: true, style, original: None }),
             color,
             size,
             hidden: false,
@@ -1093,6 +1093,12 @@ impl Measure for TextMeasure {
     fn width(&self, s: &str) -> f32 {
         text::width(s, self.0)
     }
+
+    fn caret_runs(&self, line: &str, visit: &mut dyn FnMut(&[text::CaretStop])) {
+        for run in &text::shape(line, self.0).caret_runs {
+            visit(run);
+        }
+    }
 }
 
 /// The text's box (at least a caret's width when empty).
@@ -1113,19 +1119,20 @@ impl TextShape {
     pub fn caret_rect(&self, size: usize) -> Rect {
         let f = text_font(size);
         let m = text::metrics(f);
-        let (row, col) = self.edit.row_col(self.edit.cursor);
-        let x = self.edit.x_of(row, col, &TextMeasure(f));
+        let (row, _) = self.edit.row_col(self.edit.cursor);
+        let x = self.edit.cursor_x(&TextMeasure(f));
         Rect::new(self.pos.x + x - 1.0, self.pos.y + row as f32 * m.line_spacing, 2.0, m.height)
     }
 
     /// The caret position nearest to `at`.
-    pub fn index_at(&self, at: Point, size: usize) -> usize {
+    pub fn caret_at(&self, at: Point, size: usize) -> Caret {
         let f = text_font(size);
         let m = text::metrics(f);
         let rows = self.edit.lines().len();
         let row = (((at.y - self.pos.y) / m.line_spacing).floor().max(0.0) as usize).min(rows.saturating_sub(1));
-        let col = self.edit.col_at(row, at.x - self.pos.x, &TextMeasure(f));
-        self.edit.index(row, col)
+        let mut hit = self.edit.col_at(row, at.x - self.pos.x, &TextMeasure(f));
+        hit.index = self.edit.index(row, hit.index);
+        hit
     }
 
     pub fn key(&mut self, press: &crate::keys::KeyPress, size: usize) -> KeyResult {
@@ -1137,7 +1144,7 @@ impl TextShape {
 /// it, so undo can bring the original back.
 pub fn copy_for_editing(s: &Shape, index: usize) -> Option<Shape> {
     let t = s.as_text()?;
-    let mut edit = TextEdit::new(&t.edit.text);
+    let mut edit = TextEdit::annotation(&t.edit.text);
     edit.place(edit.text.len(), false);
     Some(Shape {
         kind: Kind::Text(TextShape { pos: t.pos, edit, editing: true, style: t.style, original: Some((t.edit.text.clone(), t.pos, s.color, s.size)) }),
@@ -1201,11 +1208,20 @@ fn paint_text(p: &mut Painter<'_>, t: &TextShape, color: Color, size: usize) {
             let shade = palette.accent.with_alpha(90);
             let (ra, ca) = t.edit.row_col(a);
             let (rb, cb) = t.edit.row_col(b);
-            let measure = TextMeasure(f);
             for (r, line) in lines.iter().enumerate().take(rb + 1).skip(ra) {
-                let x0 = t.edit.x_of(r, if r == ra { ca } else { 0 }, &measure);
-                let x1 = t.edit.x_of(r, if r == rb { cb } else { line.len() }, &measure) + if r == rb { 0.0 } else { m.avg_char_width / 2.0 };
-                p.fill_rect(Rect::new(t.pos.x + x0, t.pos.y + r as f32 * m.line_spacing, x1 - x0, m.height), shade);
+                let shaped = text::shape(line, f);
+                let y = t.pos.y + r as f32 * m.line_spacing;
+                let start = if r == ra { ca } else { 0 };
+                let end = if r == rb { cb } else { line.len() };
+                for (left, right) in shaped.selection_spans(start, end) {
+                    p.fill_rect(Rect::new(t.pos.x + left, y, right - left, m.height), shade);
+                }
+                if r != rb {
+                    // A selected newline goes beyond the line, never over an unselected run.
+                    let w = m.avg_char_width / 2.0;
+                    let left = if shaped.base_rtl { -w } else { shaped.width };
+                    p.fill_rect(Rect::new(t.pos.x + left, y, w, m.height), shade);
+                }
             }
         }
     }

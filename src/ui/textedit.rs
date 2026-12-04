@@ -10,16 +10,32 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::keys::KeyPress;
 use crate::keyseq::{key, sym};
+use crate::render::text::CaretStop;
+
+/// Which adjacent grapheme the caret belongs to when one byte offset has two visual positions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Affinity {
+    BeforeNext,
+    #[default]
+    AfterPrevious,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caret {
+    pub index: usize,
+    pub affinity: Affinity,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextEdit {
     pub text: String,
     /// where the caret is
     pub cursor: usize,
+    affinity: Affinity,
     /// the other end of the selection (== cursor: none)
     pub anchor: usize,
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
+    undo: Vec<(String, Caret)>,
+    redo: Vec<(String, Caret)>,
     /// the last change was typing (undone a word at a time)
     typing: bool,
     /// A single line (a text field): Enter isn't a new line.
@@ -27,6 +43,9 @@ pub struct TextEdit {
     /// Longest allowed text, in characters (0: any).
     pub max_chars: usize,
 }
+
+const ANNOTATION_CHARS: usize = 4096;
+const HISTORY_BYTES: usize = 256 * 1024;
 
 /// What a key did to the text.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +66,16 @@ pub enum KeyResult {
 pub trait Measure {
     /// The width of `s` (one line).
     fn width(&self, s: &str) -> f32;
+
+    fn caret_runs(&self, line: &str, visit: &mut dyn FnMut(&[CaretStop])) {
+        let mut x = 0.0;
+        let mut stops = vec![(0, x)];
+        for (offset, grapheme) in line.grapheme_indices(true) {
+            x += self.width(grapheme);
+            stops.push((offset + grapheme.len(), x));
+        }
+        visit(&stops);
+    }
 }
 
 impl<F: Fn(&str) -> f32> Measure for F {
@@ -58,6 +87,12 @@ impl<F: Fn(&str) -> f32> Measure for F {
 impl TextEdit {
     pub fn new(text: &str) -> TextEdit {
         TextEdit { text: text.to_string(), cursor: text.len(), anchor: text.len(), ..Default::default() }
+    }
+
+    pub fn annotation(text: &str) -> TextEdit {
+        let mut edit = TextEdit { max_chars: ANNOTATION_CHARS, ..Default::default() };
+        edit.set_text(text);
+        edit
     }
 
     pub fn single_line(text: &str, max_chars: usize) -> TextEdit {
@@ -133,12 +168,31 @@ impl TextEdit {
         self.boundary(start + col.min(line.len()))
     }
 
+    fn push_history(history: &mut Vec<(String, Caret)>, text: &str, cursor: Caret) {
+        let mut bytes = text.len();
+        let keep = history
+            .iter()
+            .rev()
+            .take(199)
+            .take_while(|entry| {
+                bytes = bytes.saturating_add(entry.0.len());
+                bytes <= HISTORY_BYTES
+            })
+            .count();
+        history.drain(..history.len() - keep);
+        if text.len() <= HISTORY_BYTES {
+            history.push((text.to_owned(), cursor));
+        }
+    }
+
+    fn caret(&self) -> Caret {
+        Caret { index: self.cursor, affinity: self.affinity }
+    }
+
     fn snapshot(&mut self, typing: bool) {
         if !(typing && self.typing) {
-            self.undo.push((self.text.clone(), self.cursor));
-            if self.undo.len() > 200 {
-                self.undo.remove(0);
-            }
+            let caret = self.caret();
+            Self::push_history(&mut self.undo, &self.text, caret);
         }
         self.redo.clear();
         self.typing = typing;
@@ -146,27 +200,20 @@ impl TextEdit {
 
     /// Type `s` over the selection.
     pub fn insert(&mut self, s: &str) {
-        let s: String = if self.single_line { s.replace(['\n', '\r'], " ") } else { s.to_string() };
-        if s.is_empty() {
-            return;
-        }
         self.clamp();
         let (a, b) = self.selection();
-        let mut s = s;
-        if self.max_chars > 0 {
-            let room = self.max_chars.saturating_sub(self.text.chars().count() - self.text[a..b].chars().count());
-            if s.chars().count() > room {
-                s = s.chars().take(room).collect();
-                if s.is_empty() {
-                    return;
-                }
-            }
+        let room =
+            if self.max_chars == 0 { usize::MAX } else { self.max_chars.saturating_sub(self.text[..a].chars().count() + self.text[b..].chars().count()) };
+        let s: String = s.chars().take(room).map(|c| if self.single_line && matches!(c, '\n' | '\r') { ' ' } else { c }).collect();
+        if s.is_empty() {
+            return;
         }
         let typing = s != " " && s != "\n" && s.chars().count() == 1;
         self.snapshot(typing);
         self.text.replace_range(a..b, &s);
         // After what was typed, and what it joined with: a mark that comes
         // first (Arabic's number signs) makes one character with the next.
+        self.affinity = Affinity::AfterPrevious;
         self.cursor = self.boundary_up(a + s.len());
         self.anchor = self.cursor;
     }
@@ -178,14 +225,25 @@ impl TextEdit {
         self.snapshot(false);
         self.text.replace_range(a..b, "");
         // (where it was, or before what the two sides now make together)
+        self.affinity = Affinity::AfterPrevious;
         self.cursor = self.boundary(a);
         self.anchor = self.cursor;
     }
 
     /// Move the caret to `index`; with `select`, extend the selection.
     pub fn place(&mut self, index: usize, select: bool) {
+        let affinity = match index.cmp(&self.cursor) {
+            std::cmp::Ordering::Less => Affinity::BeforeNext,
+            std::cmp::Ordering::Greater => Affinity::AfterPrevious,
+            std::cmp::Ordering::Equal => self.affinity,
+        };
+        self.place_caret(Caret { index, affinity }, select);
+    }
+
+    pub fn place_caret(&mut self, caret: Caret, select: bool) {
         self.clamp();
-        self.cursor = self.boundary(index.min(self.text.len()));
+        self.affinity = caret.affinity;
+        self.cursor = self.boundary(caret.index.min(self.text.len()));
         if !select {
             self.anchor = self.cursor;
         }
@@ -195,11 +253,13 @@ impl TextEdit {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
+        self.affinity = Affinity::AfterPrevious;
     }
 
     pub fn set_text(&mut self, text: &str) {
-        self.text = text.to_string();
+        self.text = if self.max_chars > 0 { text.chars().take(self.max_chars).collect() } else { text.to_owned() };
         self.cursor = self.text.len();
+        self.affinity = Affinity::AfterPrevious;
         self.anchor = self.cursor;
     }
 
@@ -228,38 +288,51 @@ impl TextEdit {
 
     /// Undo (or redo) the last change to the text; false if there's none.
     pub fn undo_edit(&mut self, redo: bool) -> bool {
+        let caret = self.caret();
         let (source, target) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some((text, cursor)) = source.pop() else { return false };
-        target.push((self.text.clone(), self.cursor));
+        Self::push_history(target, &self.text, caret);
         self.text = text;
-        self.cursor = cursor.min(self.text.len());
+        self.cursor = cursor.index.min(self.text.len());
+        self.affinity = cursor.affinity;
         self.anchor = self.cursor;
         self.typing = false;
         true
     }
 
-    /// The column on `row` nearest to `x` (from the line's left).
-    pub fn col_at(&self, row: usize, x: f32, m: &dyn Measure) -> usize {
+    /// The visual run under x decides which side of a bidi boundary was hit.
+    pub fn col_at(&self, row: usize, x: f32, m: &dyn Measure) -> Caret {
         let lines = self.lines();
         let line = lines.get(row).copied().unwrap_or("");
-        let mut best = 0;
-        let mut best_d = x.abs();
-        for (b, g) in line.grapheme_indices(true) {
-            let end = b + g.len();
-            let d = (m.width(&line[..end]) - x).abs();
-            if d < best_d {
-                best = end;
-                best_d = d;
+        let mut best = Caret::default();
+        let mut best_distance = f32::INFINITY;
+        m.caret_runs(line, &mut |stops| {
+            let (Some(&(_, a)), Some(&(last, b))) = (stops.first(), stops.last()) else { return };
+            let distance = (x - x.clamp(a.min(b), a.max(b))).abs();
+            if distance < best_distance {
+                best_distance = distance;
+                let &(index, _) = stops.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).unwrap();
+                best = Caret { index, affinity: if index == last { Affinity::AfterPrevious } else { Affinity::BeforeNext } };
             }
-        }
+        });
         best
     }
 
-    /// The x of a position on its line.
-    pub fn x_of(&self, row: usize, col: usize, m: &dyn Measure) -> f32 {
+    pub fn cursor_x(&self, m: &dyn Measure) -> f32 {
+        let (row, col) = self.row_col(self.cursor);
         let lines = self.lines();
-        let line = lines.get(row).copied().unwrap_or("");
-        m.width(&line[..col.min(line.len())])
+        let mut preferred = None;
+        let mut fallback = 0.0;
+        m.caret_runs(lines[row], &mut |stops| {
+            if let Ok(i) = stops.binary_search_by_key(&col, |s| s.0) {
+                fallback = stops[i].1;
+                // At a shared boundary use the edge on the side the caret came from.
+                if (i > 0 && self.affinity == Affinity::AfterPrevious) || (i + 1 < stops.len() && self.affinity == Affinity::BeforeNext) {
+                    preferred = Some(fallback);
+                }
+            }
+        });
+        preferred.unwrap_or(fallback)
     }
 
     /// A key while typing.
@@ -269,7 +342,7 @@ impl TextEdit {
         let alt = press.alt();
         self.clamp();
         let (a, b) = self.selection();
-        let (row, col) = self.row_col(self.cursor);
+        let (row, _) = self.row_col(self.cursor);
         let k = press.key;
         if k == key::ESCAPE {
             return KeyResult::Commit;
@@ -346,10 +419,10 @@ impl TextEdit {
             let rows = self.lines().len();
             if (up && row > 0) || (!up && row + 1 < rows) {
                 let target = if up { row - 1 } else { row + 1 };
-                let x = self.x_of(row, col, m);
-                let c = self.col_at(target, x, m);
-                let to = self.index(target, c);
-                self.place(to, shift);
+                let x = self.cursor_x(m);
+                let mut hit = self.col_at(target, x, m);
+                hit.index = self.index(target, hit.index);
+                self.place_caret(hit, shift);
             } else {
                 self.place(if up { 0 } else { self.text.len() }, shift);
             }
@@ -383,7 +456,10 @@ impl TextEdit {
 
     /// Text from the clipboard, as Python's paste cleaned it.
     pub fn paste(&mut self, clip: &str) {
-        let s = clip.replace("\r\n", "\n").replace('\t', "    ");
+        // CRLF is the only normalization that contracts its input.
+        let limit = self.max_chars.saturating_mul(2);
+        let end = if limit == 0 { clip.len() } else { clip.char_indices().nth(limit).map_or(clip.len(), |(byte, _)| byte) };
+        let s = clip[..end].replace("\r\n", "\n").replace('\t', "    ");
         self.insert(&s);
     }
 }
@@ -461,6 +537,21 @@ mod tests {
         t.place(3, false);
         t.key(&press(key::BACKSPACE, 0, ""), &w);
         assert_eq!((t.text.as_str(), t.cursor), ("\u{600}z", 0));
+    }
+
+    #[test]
+    fn annotation_limit_allows_replacing_a_selection() {
+        let mut edit = TextEdit::annotation("");
+        assert_eq!(edit.max_chars, ANNOTATION_CHARS);
+        edit.max_chars = 4;
+        edit.paste("猫a\r\nbc");
+        assert_eq!(edit.text, "猫a\nb");
+        edit.place(0, false);
+        edit.place("猫".len(), true);
+        edit.insert("字語");
+        assert_eq!(edit.text, "字a\nb");
+        assert!(edit.undo_edit(false));
+        assert_eq!(edit.text, "猫a\nb");
     }
 
     #[test]

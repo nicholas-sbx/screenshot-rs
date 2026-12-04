@@ -1436,8 +1436,8 @@ impl Editor {
             // Dragging in the text selects (only the select tool moves text).
             let size = s.size;
             if let Some(t) = s.as_text_mut() {
-                let i = t.index_at(pic, size);
-                t.edit.place(i, true);
+                let hit = t.caret_at(pic, size);
+                t.edit.place_caret(hit, true);
                 self.damaged = true;
             }
             return;
@@ -1564,8 +1564,8 @@ impl Editor {
             // In the text being typed: the caret goes there (Shift: selects
             // to there); a drag moves the text.
             let (t, size) = t;
-            let i = t.index_at(pic, size);
-            t.edit.place(i, shift);
+            let hit = t.caret_at(pic, size);
+            t.edit.place_caret(hit, shift);
             self.text_drag = Some((pic, t.pos));
             self.damaged = true;
             return;
@@ -1581,8 +1581,8 @@ impl Editor {
                         let Some(mut s) = copy_for_editing(&self.shapes[i].1, i) else { return };
                         let size = s.size;
                         if let Some(t) = s.as_text_mut() {
-                            let idx = t.index_at(pic, size);
-                            t.edit.place(idx, false);
+                            let hit = t.caret_at(pic, size);
+                            t.edit.place_caret(hit, false);
                             self.text_drag = Some((pic, t.pos));
                         }
                         s
@@ -2674,6 +2674,45 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(base.join("moved")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no temporary file left: {left:?}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mixed_direction_highlight_matches_cut() {
+        let mut ed = editor();
+        let pos = at(&ed, 40.0, 80.0);
+        ed.set_tool(Tool::Text);
+        ed.button(Button::Left, true, pos, 0);
+        ed.button(Button::Left, false, pos, 0);
+        ed.commit_string("abאבcd");
+        let key = |k, mods| KeyPress { key: k, mods, ..Default::default() };
+        ed.key(&key(key::HOME, 0));
+        let shape = ed.text_edit.as_ref().unwrap();
+        let origin = shape.as_text().unwrap().pos;
+        let font = text::font(shapes::TEXT_SIZES_PX[shape.size], text::BOLD);
+        let line = text::shape("abאבcd", font);
+        // Six plain glyphs in visual order: a, b, bet, aleph, c, d.
+        assert_eq!(line.glyphs.len(), 6);
+        let ends = line.glyphs.iter().skip(1).map(|g| g.x).chain([line.width]);
+        let centers: Vec<_> = line.glyphs.iter().zip(ends).map(|(g, end)| (origin.x + (g.x + end) * 0.5) as u32).collect();
+        let pixels = |ed: &Editor| {
+            let mut img = ed.image.as_ref().clone();
+            ed.text_edit.as_ref().unwrap().paint(&mut Painter::new(img.pixmap_mut(), 1.0), &ed.image, 1.0);
+            centers.iter().map(|&x| img.pixel(x, origin.y as u32 + 1)).collect::<Vec<_>>()
+        };
+        let before = pixels(&ed);
+        let shaded = |ed: &Editor| pixels(ed).iter().zip(&before).map(|(a, b)| a != b).collect::<Vec<_>>();
+
+        for _ in 0..3 {
+            ed.key(&key(key::RIGHT, keyseq::SHIFT));
+        }
+        assert_eq!(shaded(&ed), [true, true, false, true, false, false]);
+        ed.key(&key(key::RIGHT, keyseq::SHIFT));
+        assert_eq!(shaded(&ed), [true, true, true, true, false, false]);
+        ed.key(&key(key::LEFT, keyseq::SHIFT));
+        assert_eq!(shaded(&ed), [true, true, false, true, false, false]);
+        ed.key(&key(key::X, keyseq::CTRL));
+        assert!(matches!(ed.take_requests().as_slice(), [Request::CopyText(s)] if s == "abא"));
+        assert_eq!(ed.text_edit.as_ref().unwrap().as_text().unwrap().edit.text, "בcd");
     }
 
     #[test]

@@ -77,11 +77,30 @@ pub struct Placed {
     pub y: f32,
 }
 
+/// UTF-8 grapheme boundary and its x coordinate within the shaped line.
+pub type CaretStop = (usize, f32);
+
 /// One shaped line of text.
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pub glyphs: Vec<Placed>,
     pub width: f32,
+    /// Visual order of directional runs; stops within a run are in byte order.
+    /// A shared logical boundary can have a different x in each run.
+    pub caret_runs: Vec<Vec<CaretStop>>,
+    pub base_rtl: bool,
+}
+
+impl Line {
+    /// Intersect the logical selection with each run before mapping its ends to x.
+    pub fn selection_spans(&self, start: usize, end: usize) -> impl Iterator<Item = (f32, f32)> + '_ {
+        self.caret_runs.iter().filter_map(move |stops| {
+            let inside = stops.get(stops.partition_point(|s| s.0 < start)..stops.partition_point(|s| s.0 <= end))?;
+            let (_, from) = inside.first()?;
+            let (_, to) = inside.last()?;
+            (from != to).then_some((from.min(*to), from.max(*to)))
+        })
+    }
 }
 
 // -- the font system ------------------------------------------------------------
@@ -567,6 +586,7 @@ impl System {
         // Runs in visual order, each one direction.
         let runs: Vec<(std::ops::Range<usize>, bool)> = if text.chars().any(is_rtl_char) {
             let bidi = unicode_bidi::BidiInfo::new(text, None);
+            line.base_rtl = bidi.paragraphs.first().is_some_and(|p| p.level.is_rtl());
             let mut out = Vec::new();
             for para in &bidi.paragraphs {
                 let (levels, ranges) = bidi.visual_runs(para, para.range.clone());
@@ -596,8 +616,15 @@ impl System {
             if rtl {
                 pieces.reverse();
             }
+            let mut stops = Vec::new();
             for (r, face) in pieces {
-                x = self.shape_piece(&text[r.clone()], r.start, face, rtl, spec, x, &mut line);
+                x = self.shape_piece(&text[r.clone()], r.start, face, rtl, spec, x, &mut line.glyphs, &mut stops);
+            }
+            // Font pieces share the same direction: their common edge is one stop.
+            stops.sort_by_key(|s| s.0);
+            stops.dedup_by_key(|s| s.0);
+            if !stops.is_empty() {
+                line.caret_runs.push(stops);
             }
         }
         line.width = x;
@@ -605,7 +632,17 @@ impl System {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn shape_piece(&mut self, s: &str, _start: usize, face: u32, rtl: bool, spec: FontSpec, x0: f32, line: &mut Line) -> f32 {
+    fn shape_piece(
+        &mut self,
+        s: &str,
+        start: usize,
+        face: u32,
+        rtl: bool,
+        spec: FontSpec,
+        x0: f32,
+        glyphs: &mut Vec<Placed>,
+        stops: &mut Vec<CaretStop>,
+    ) -> f32 {
         let f = &mut self.faces[face as usize];
         let upem = f.upem;
         let Some(font) = f.shaper_font(spec.weight) else { return x0 };
@@ -619,9 +656,32 @@ impl System {
         }
         let k = spec.px / upem;
         let mut x = x0;
+        let mut clusters: Vec<(usize, f32, f32)> = Vec::new();
         for (info, pos) in buf.glyph_infos().iter().zip(buf.glyph_positions()) {
-            line.glyphs.push(Placed { face, id: info.glyph_id, weight: spec.weight, px: spec.px, x: x + pos.x_offset as f32 * k, y: -pos.y_offset as f32 * k });
-            x += pos.x_advance as f32 * k;
+            glyphs.push(Placed { face, id: info.glyph_id, weight: spec.weight, px: spec.px, x: x + pos.x_offset as f32 * k, y: -pos.y_offset as f32 * k });
+            let right = x + pos.x_advance as f32 * k;
+            let offset = info.cluster as usize;
+            match clusters.last_mut() {
+                Some((previous, _, end)) if *previous == offset => *end = right,
+                _ => clusters.push((offset, x, right)),
+            }
+            x = right;
+        }
+        if rtl {
+            clusters.reverse();
+        }
+        for (i, &(offset, left, right)) in clusters.iter().enumerate() {
+            let end = clusters.get(i + 1).map_or(s.len(), |cluster| cluster.0);
+            let span = &s[offset..end];
+            let count = span.graphemes(true).count();
+            let (from, to) = if rtl { (right, left) } else { (left, right) };
+            // A ligature can cover several editable graphemes.
+            for (step, (byte, _)) in span.grapheme_indices(true).enumerate() {
+                stops.push((start + offset + byte, from + (to - from) * step as f32 / count as f32));
+            }
+            if end == s.len() {
+                stops.push((start + end, to));
+            }
         }
         x
     }
@@ -972,6 +1032,22 @@ mod tests {
         // Fallback: CJK and Arabic get glyphs from somewhere.
         assert!(width("漢字", spec) > 10.0);
         assert!(width("مرحبا", spec) > 10.0);
+    }
+
+    #[test]
+    fn caret_stops_follow_graphemes_and_writing_direction() {
+        let spec = font(12.0, MEDIUM);
+        for (sample, rtl) in [("office e\u{301}", false), ("مرحبا", true)] {
+            let line = shape(sample, spec);
+            assert_eq!(line.caret_runs.len(), 1);
+            let stops = &line.caret_runs[0];
+            let offsets: Vec<_> = stops.iter().map(|p| p.0).collect();
+            let mut expected: Vec<_> = sample.grapheme_indices(true).map(|g| g.0).collect();
+            expected.push(sample.len());
+            assert_eq!(offsets, expected);
+            assert!(stops.windows(2).all(|w| if rtl { w[0].1 >= w[1].1 } else { w[0].1 <= w[1].1 }));
+            assert!((stops[if rtl { 0 } else { expected.len() - 1 }].1 - line.width).abs() < 0.001);
+        }
     }
 
     #[test]

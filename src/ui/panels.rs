@@ -11,7 +11,8 @@ use crate::render::Painter;
 use crate::render::paint::{Align, Pen, sk};
 use crate::render::text::{self, MEDIUM};
 use crate::render::theme::{self, Color};
-use crate::ui::textedit::{KeyResult, TextEdit};
+use crate::ui::shapes::TextMeasure;
+use crate::ui::textedit::{Caret, KeyResult, TextEdit};
 use crate::ui::widgets::{Item, Look, Pointer, layout_row, paint_item, paint_panel};
 use crate::util;
 
@@ -143,7 +144,7 @@ impl LineEdit {
     /// Keep the caret in view.
     fn follow(&mut self) {
         let inner = self.rect.w - 18.0;
-        let caret = text::width(&self.edit.text[..self.edit.cursor], self.font);
+        let caret = self.edit.cursor_x(&TextMeasure(self.font));
         if caret - self.scroll > inner {
             self.scroll = caret - inner;
         } else if caret < self.scroll {
@@ -158,30 +159,29 @@ impl LineEdit {
     /// Where the caret is drawn.
     pub fn caret_rect(&self) -> Rect {
         let m = text::metrics(self.font);
-        let cx = self.text_x() + text::width(&self.edit.text[..self.edit.cursor], self.font);
+        let cx = self.text_x() + self.edit.cursor_x(&TextMeasure(self.font));
         Rect::new(cx.round(), self.rect.y + (self.rect.h - m.height) / 2.0, 1.0, m.height)
     }
 
-    pub fn index_at(&self, x: f32) -> usize {
-        let m = |s: &str| text::width(s, self.font);
+    fn caret_at(&self, x: f32) -> Caret {
+        let m = TextMeasure(self.font);
         self.edit.col_at(0, x - self.text_x(), &m)
     }
 
     pub fn press(&mut self, at: Point, shift: bool) {
         self.focused = true;
-        let i = self.index_at(at.x);
-        self.edit.place(i, shift);
+        let hit = self.caret_at(at.x);
+        self.edit.place_caret(hit, shift);
     }
 
     pub fn drag_to(&mut self, at: Point) {
-        let i = self.index_at(at.x);
-        self.edit.place(i, true);
+        let hit = self.caret_at(at.x);
+        self.edit.place_caret(hit, true);
         self.follow();
     }
 
     pub fn key(&mut self, press: &KeyPress) -> KeyResult {
-        let font = self.font;
-        let m = move |s: &str| text::width(s, font);
+        let m = TextMeasure(self.font);
         let r = self.edit.key(press, &m);
         self.follow();
         r
@@ -198,9 +198,9 @@ impl LineEdit {
         let x = self.text_x();
         if self.focused && self.edit.has_selection() {
             let (a, b) = self.edit.selection();
-            let x0 = text::width(&self.edit.text[..a], self.font);
-            let x1 = text::width(&self.edit.text[..b], self.font);
-            p.fill_rect(Rect::new(x + x0, baseline - m.ascent, x1 - x0, m.height), c.hover);
+            for (left, right) in text::shape(&self.edit.text, self.font).selection_spans(a, b) {
+                p.fill_rect(Rect::new(x + left, baseline - m.ascent, right - left, m.height), c.hover);
+            }
         }
         if self.edit.text.is_empty() && !self.placeholder.is_empty() {
             p.draw_text_at(Point::new(x, baseline), &self.placeholder, self.font, c.muted);
@@ -588,6 +588,38 @@ impl RecordPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_keeps_the_clicked_side_of_a_bidi_boundary() {
+        let font = text::font(24.0, text::NORMAL);
+        let mut field = LineEdit::new(Rect::new(0.0, 0.0, 250.0, 40.0), "abאב", font, 64);
+        let line = text::shape(field.text(), font);
+        let x = field.text_x();
+        // The right edge of b and the right edge of aleph are both byte 2.
+        let left = line.glyphs[2].x;
+        let right = line.width;
+        for edge in [left, right] {
+            field.press(Point::new(x + edge - 0.25, 20.0), false);
+            assert_eq!(field.edit.cursor, 2);
+            assert_eq!(field.caret_rect().x, (x + edge).round());
+        }
+
+        let pixels = |field: &LineEdit| {
+            let mut img = Image::new(250, 40).unwrap();
+            field.paint(&mut Painter::new(img.pixmap_mut(), 1.0), true);
+            let y = field.caret_rect().top().ceil() as u32 + 1;
+            [left / 2.0, (left + right) / 2.0].map(|dx| img.pixel((x + dx) as u32, y))
+        };
+        let before = pixels(&field);
+        field.drag_to(Point::new(x + left + 0.25, 20.0));
+        assert_eq!(field.edit.selected(), "אב");
+        let after = pixels(&field);
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1], after[1], "the trailing RTL run is visibly selected");
+        let cut = KeyPress { key: crate::keyseq::key::X, mods: crate::keyseq::CTRL, ..Default::default() };
+        assert_eq!(field.key(&cut), KeyResult::Copy("אב".into()));
+        assert_eq!(field.text(), "ab");
+    }
 
     #[test]
     fn chips_never_overlap() {
