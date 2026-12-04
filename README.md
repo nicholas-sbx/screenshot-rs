@@ -221,7 +221,11 @@ On X11 any program can read the screen and the keyboard: that's X11's design, wh
 - **D-Bus**: replies from KWin's window script are only accepted from KWin's own connection; shortcut presses only from the shortcut service's (or the portal's, for the session it gave), notification clicks only from the notification server's (its current owner, followed through the bus's own announcements). Nothing waits on the bus while its messages come in, so a flood of forged ones can't stall it. Window lists and titles are capped in size.
 - **What the screen says stays text**: code contents and window titles shown in notifications are escaped, with invisible direction overrides replaced, so a QR code can't pose as something else; "Open" is only offered for http(s), mailto, tel, sms, geo and matrix links.
 - **Commands you configure** ("run after capture"): `{path}` becomes a reference to `$FLATSHOT_PATH`, quoted to fit where it stands, so the file's name (which may come from a window title) is never read by the shell.
-- **Programs Flatshot starts** are run by their full path from `$PATH` (never the current folder) and inherit nothing but stdin, stdout and stderr: not the screen-cast stream, nor any other descriptor. Text printed to a terminal (a code's text, file names) has its control characters replaced.
+- **Programs Flatshot starts** are run by their full path from `$PATH` (never the current folder) and inherit only stdin, stdout and stderr. When recording through the portal, only the selected recorder also receives the screen-cast stream on fd 3. Text printed to a terminal (a code's text, file names) has its control characters replaced.
+
+Helper launches require the kernel's [`close_range(CLOSE_RANGE_CLOEXEC)`](https://man7.org/linux/man-pages/man2/close_range.2.html) operation (Linux 5.11 or a backport). On an older kernel without it, or if a sandbox blocks it, Flatshot refuses to start the helper rather than pass along other open descriptors. For example, a recorder may be installed but still not start. If the portal stream itself cannot be marked close-on-exec, Flatshot also refuses to use it.
+
+Run `flatshot-rs --diagnose` in the same environment and check **helper launch**. If the probe cannot start, it shows the OS error. Check kernel support and, if sandboxed, contact the sandbox maintainer.
 
 ## Development
 

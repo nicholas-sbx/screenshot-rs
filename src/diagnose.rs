@@ -2,13 +2,14 @@
 //! and what's missing.
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
-use crate::{capture, cli, config, ipc, record};
+use crate::{capture, cli, config, ipc, record, util};
 
 struct Registry;
 
@@ -47,6 +48,21 @@ fn kwin_desktop_file(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+// Exercise the ordinary helper's actual pre-exec guard. Re-run this exact
+// binary with an option that exits before connecting to the desktop, rather
+// than looking up a helper on PATH or changing descriptors in this process.
+fn helper_launch() -> String {
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match util::inherit_nothing(&mut cmd).status() {
+        Ok(status) if status.success() => "ok (descriptor isolation enabled)".into(),
+        Ok(status) => format!("probe exited with {status}"),
+        Err(e) => {
+            format!("probe could not start: {e}; helpers require close_range(CLOSE_RANGE_CLOEXEC) support from the kernel and permission from the sandbox")
+        }
+    }
+}
+
 fn rows(out: &mut Vec<String>, data: &[(&str, String)]) {
     let width = data.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     for (k, v) in data {
@@ -64,6 +80,7 @@ pub fn report() -> String {
         ("pid", std::process::id().to_string()),
         ("executable", exe_text),
         ("desktop", if desktop.is_empty() { "unknown".into() } else { desktop.clone() }),
+        ("helper launch", helper_launch()),
     ];
     let globals = match std::env::var_os("WAYLAND_DISPLAY") {
         Some(d) if !crate::x11::chosen() => {

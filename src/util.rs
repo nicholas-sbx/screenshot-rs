@@ -110,19 +110,17 @@ pub fn command(name: &str) -> Option<Command> {
 /// screen-cast stream among them).
 pub fn inherit_nothing(cmd: &mut Command) -> &mut Command {
     // SAFETY: close_range(2) is a plain system call, async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            cloexec_from(3);
-            Ok(())
-        })
-    }
+    unsafe { cmd.pre_exec(|| cloexec_from(3)) }
 }
 
 /// Mark descriptors `first` and up close-on-exec (between fork and exec:
-/// async-signal-safe). Kernels before 5.11 can't; nothing is done there.
-pub fn cloexec_from(first: u32) {
+/// async-signal-safe). Abort the spawn if the kernel cannot set the flags.
+pub fn cloexec_from(first: u32) -> std::io::Result<()> {
     // SAFETY: a system call taking only integers.
-    unsafe { libc::syscall(libc::SYS_close_range, first, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) };
+    if unsafe { libc::syscall(libc::SYS_close_range, first, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Start a program that carries on by itself: found on $PATH, in its own
@@ -145,8 +143,7 @@ pub fn spawn_detached(argv: &[&OsStr], env: &[(&str, &OsStr)]) -> bool {
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
-            cloexec_from(3);
-            Ok(())
+            cloexec_from(3)
         });
     }
     match cmd.spawn() {
@@ -156,7 +153,11 @@ pub fn spawn_detached(argv: &[&OsStr], env: &[(&str, &OsStr)]) -> bool {
             });
             true
         }
-        Err(_) => false,
+        Err(e) => {
+            // Arguments and environment may contain capture paths or user commands.
+            warn!("could not start detached helper: {e} (see flatshot-rs --diagnose)");
+            false
+        }
     }
 }
 
