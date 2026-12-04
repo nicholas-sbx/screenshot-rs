@@ -26,7 +26,7 @@ wait_for noted 'server ready' "$F/notify.log"
 "$BIN" --tray -v >"$F/tray.log" 2>&1 & tray=$!
 cleanup() {
     kill "$tray" "$daemon" 2>/dev/null || true
-    if [ "$1" -ne 0 ]; then tail -50 "$F/"*.log >&2; fi
+    if [ "$1" -ne 0 ]; then tail -n 50 "$F/"*.log >&2; fi
     rm -rf "$F"
 }
 trap 'cleanup $?' EXIT
@@ -36,14 +36,13 @@ wait_for png_seen
 p=$(ls "$XDG_RUNTIME_DIR"/flatshot-rs/temporary-captures/*/*.png)
 original=$(stat -c %i "$p")
 wait_for noted 'clicked annotate' "$F/notify.log"
-# The action opens the editor; wait for its window before driving it.
-editor_open() { xwininfo -root -tree | grep -q 'Annotate'; }
-wait_for editor_open
+# The action opens the only window of this tray instance on the test display.
+wait_for noted 'painted [0-9]' "$F/tray.log"
 "$EX/xinject" move 400 300 sleep 200 key b drag 300 250 450 380 sleep 200 key ctrl+s sleep 400 key ctrl+w sleep 300
 test "$original" != "$(stat -c %i "$p")" || { echo "Editor did not replace PNG"; exit 1; }
 test "$("$EX/xpaste" UTF8_STRING)" = "$p"
 id=$(sed -n 's/.*clicked annotate on \([0-9][0-9]*\):.*/\1/p' "$F/notify.log" | head -n1)
-gdbus call --session --dest org.freedesktop.Notifications --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.CloseNotification "$id"
+dbus-send --session --print-reply --dest=org.freedesktop.Notifications /org/freedesktop/Notifications org.freedesktop.Notifications.CloseNotification "uint32:$id"
 old_sweep "$p"
 test -f "$p"
 echo "ok: Annotate → Save replaced the inode; the active clipboard path survived closure and expiry."
